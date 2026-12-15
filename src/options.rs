@@ -107,6 +107,13 @@ struct SessionConfig {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
+pub enum Brain {
+    Skydive,
+    Claude,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
 pub enum Mode {
     Sandbox,
     Linux,
@@ -204,6 +211,15 @@ pub struct Options {
     pub no_wake_chimes: bool,
     #[arg(skip)]
     config_wake_word: WakeConfig,
+    /// Which model drives the desktop: the Skydive service or Claude through the `claude` CLI.
+    #[arg(long, value_enum, default_value = "skydive")]
+    pub brain: Brain,
+    /// Claude model alias or name for --brain claude.
+    #[arg(long, default_value = "haiku", value_name = "MODEL")]
+    pub claude_model: String,
+    /// Maximum Claude observe/act steps per request.
+    #[arg(long, default_value_t = 25, value_name = "N")]
+    pub claude_max_steps: u32,
     /// Capture target.
     #[arg(long, value_enum, default_value = "sandbox")]
     pub mode: Mode,
@@ -380,6 +396,21 @@ impl Options {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.brain == Brain::Claude {
+            ensure!(
+                !self.ui
+                    && !self.mic
+                    && self.audio_input.is_none()
+                    && !self.wake_word_enabled()
+                    && !self.demo,
+                "--brain claude cannot be combined with --ui, --mic, --audio-input, --wake-word or --demo"
+            );
+            ensure!(
+                self.transport() == Transport::Rust,
+                "--brain claude requires --transport rust"
+            );
+            ensure!(self.claude_max_steps >= 1, "Use at least one Claude step");
+        }
         ensure!(
             self.fps > 0.0
                 && self.fps <= 30.0
@@ -486,6 +517,9 @@ impl Options {
 
     pub fn limit(&self) -> Option<Duration> {
         self.timeout.map(Duration::from_secs_f64).or_else(|| {
+            if self.brain == Brain::Claude {
+                return (!self.bar && !self.interactive).then_some(Duration::from_secs(120));
+            }
             (!self.ui && !self.bar && !self.wake_word_enabled()).then_some(Duration::from_secs(35))
         })
     }
