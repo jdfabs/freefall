@@ -1,0 +1,15 @@
+model: Qwen/Qwen3.5-9B
+dataset: /path/to/dataset_dir      # output of scripts/dataset/build.py
+kind: vlm_sft
+out_dir: /Drives/M2_Data/finetune/out/qwen35_9b_vlm
+seed: 0
+quant4: true
+lora: {r: 16, alpha: 32, dropout: 0.05}
+image_max_pixels: 313600   # 9B at 4-bit is tight under ~10 GB; keep images small
+max_seq_len: 2048
+batch_size: 1
+grad_accum: 16
+lr: 1.0e-4
+epochs: 2
+warmup_steps: 10
+vram_cap_gb: 11

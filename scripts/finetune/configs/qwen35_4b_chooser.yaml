@@ -1,0 +1,15 @@
+model: Qwen/Qwen3.5-4B
+dataset: /path/to/dataset_dir      # output of scripts/dataset/build.py
+kind: chooser_sft
+out_dir: /Drives/M2_Data/finetune/out/qwen35_4b_chooser
+seed: 0
+quant4: true
+lora: {r: 32, alpha: 64, dropout: 0.05}
+image_max_pixels: 524288   # ~ 724x724; raise to 921600 for full 1280x720 if VRAM allows
+max_seq_len: 3072
+batch_size: 1
+grad_accum: 16
+lr: 1.0e-4
+epochs: 2
+warmup_steps: 10
+vram_cap_gb: 10
