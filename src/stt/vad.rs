@@ -1,0 +1,232 @@
+//! Energy-based voice activity detection that cuts a sample stream into utterances.
+
+use std::collections::VecDeque;
+
+pub const SAMPLE_RATE: u32 = 16_000;
+/// Analysis frame length (20 ms).
+pub const FRAME_SAMPLES: usize = 320;
+const FRAME_MS: u32 = 20;
+/// Absolute RMS floor for speech; the adaptive threshold never drops below it.
+const MIN_THRESHOLD: f32 = 0.012;
+/// Speech must exceed the tracked noise floor by this factor.
+const NOISE_FACTOR: f32 = 3.0;
+/// Audio kept from before speech onset so first phonemes are not clipped.
+const PREROLL_MS: u32 = 300;
+/// Utterances with less voiced audio than this are discarded as clicks.
+const MIN_SPEECH_MS: u32 = 160;
+
+#[derive(Clone, Debug)]
+pub struct VadConfig {
+    pub silence_ms: u32,
+    pub max_utterance_ms: u32,
+}
+
+impl Default for VadConfig {
+    fn default() -> Self {
+        Self {
+            silence_ms: 800,
+            max_utterance_ms: 30_000,
+        }
+    }
+}
+
+pub struct Segmenter {
+    cfg: VadConfig,
+    pending: Vec<f32>,
+    preroll: VecDeque<f32>,
+    utterance: Vec<f32>,
+    in_speech: bool,
+    voiced_frames: u32,
+    silent_frames: u32,
+    noise_floor: f32,
+}
+
+fn rms(frame: &[f32]) -> f32 {
+    if frame.is_empty() {
+        return 0.0;
+    }
+    (frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32).sqrt()
+}
+
+impl Segmenter {
+    pub fn new(cfg: VadConfig) -> Self {
+        Self {
+            cfg,
+            pending: Vec::new(),
+            preroll: VecDeque::new(),
+            utterance: Vec::new(),
+            in_speech: false,
+            voiced_frames: 0,
+            silent_frames: 0,
+            noise_floor: 0.0,
+        }
+    }
+
+    /// Drop any partial utterance (used when listening is paused).
+    pub fn reset(&mut self) {
+        self.pending.clear();
+        self.preroll.clear();
+        self.utterance.clear();
+        self.in_speech = false;
+        self.voiced_frames = 0;
+        self.silent_frames = 0;
+    }
+
+    /// Feed samples; returns every utterance completed by this input.
+    pub fn push(&mut self, samples: &[f32]) -> Vec<Vec<f32>> {
+        self.pending.extend_from_slice(samples);
+        let mut done = Vec::new();
+        let mut offset = 0;
+        while self.pending.len() - offset >= FRAME_SAMPLES {
+            let frame: Vec<f32> = self.pending[offset..offset + FRAME_SAMPLES].to_vec();
+            offset += FRAME_SAMPLES;
+            if let Some(utt) = self.frame(&frame) {
+                done.push(utt);
+            }
+        }
+        self.pending.drain(..offset);
+        done
+    }
+
+    /// Flush a trailing utterance at end of stream.
+    pub fn finish(&mut self) -> Option<Vec<f32>> {
+        self.end_utterance()
+    }
+
+    fn frame(&mut self, frame: &[f32]) -> Option<Vec<f32>> {
+        let level = rms(frame);
+        let threshold = (self.noise_floor * NOISE_FACTOR).max(MIN_THRESHOLD);
+        let voiced = level > threshold;
+        if !self.in_speech {
+            if voiced {
+                self.in_speech = true;
+                self.utterance.extend(self.preroll.drain(..));
+                self.utterance.extend_from_slice(frame);
+                self.voiced_frames = 1;
+                self.silent_frames = 0;
+            } else {
+                self.noise_floor = if self.noise_floor == 0.0 {
+                    level
+                } else {
+                    self.noise_floor * 0.95 + level * 0.05
+                };
+                self.preroll.extend(frame.iter().copied());
+                let cap = (SAMPLE_RATE * PREROLL_MS / 1000) as usize;
+                while self.preroll.len() > cap {
+                    self.preroll.pop_front();
+                }
+            }
+            return None;
+        }
+        self.utterance.extend_from_slice(frame);
+        if voiced {
+            self.voiced_frames += 1;
+            self.silent_frames = 0;
+        } else {
+            self.silent_frames += 1;
+        }
+        let too_long =
+            self.utterance.len() as u32 / (SAMPLE_RATE / 1000) >= self.cfg.max_utterance_ms;
+        if self.silent_frames * FRAME_MS >= self.cfg.silence_ms || too_long {
+            return self.end_utterance();
+        }
+        None
+    }
+
+    fn end_utterance(&mut self) -> Option<Vec<f32>> {
+        let voiced_ms = self.voiced_frames * FRAME_MS;
+        let utt = std::mem::take(&mut self.utterance);
+        self.in_speech = false;
+        self.voiced_frames = 0;
+        self.silent_frames = 0;
+        self.preroll.clear();
+        (voiced_ms >= MIN_SPEECH_MS && !utt.is_empty()).then_some(utt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn silence(ms: u32) -> Vec<f32> {
+        vec![0.0; (SAMPLE_RATE * ms / 1000) as usize]
+    }
+
+    fn tone(ms: u32) -> Vec<f32> {
+        (0..(SAMPLE_RATE * ms / 1000) as usize)
+            .map(|i| 0.3 * (i as f32 * 440.0 * std::f32::consts::TAU / SAMPLE_RATE as f32).sin())
+            .collect()
+    }
+
+    fn run(seg: &mut Segmenter, pcm: &[f32]) -> Vec<Vec<f32>> {
+        // Feed in odd-sized chunks to exercise frame buffering.
+        pcm.chunks(1_234).flat_map(|c| seg.push(c)).collect()
+    }
+
+    #[test]
+    fn segments_tone_between_silence() {
+        let mut seg = Segmenter::new(VadConfig::default());
+        let mut pcm = silence(500);
+        pcm.extend(tone(1_000));
+        pcm.extend(silence(1_500));
+        let out = run(&mut seg, &pcm);
+        assert_eq!(out.len(), 1);
+        let ms = out[0].len() as u32 * 1000 / SAMPLE_RATE;
+        assert!((1_000..=2_300).contains(&ms), "utterance {ms} ms");
+        assert!(seg.finish().is_none());
+    }
+
+    #[test]
+    fn short_pause_does_not_split() {
+        let mut seg = Segmenter::new(VadConfig::default());
+        let mut pcm = tone(500);
+        pcm.extend(silence(400));
+        pcm.extend(tone(500));
+        pcm.extend(silence(1_000));
+        assert_eq!(run(&mut seg, &pcm).len(), 1);
+    }
+
+    #[test]
+    fn long_pause_splits_in_two() {
+        let mut seg = Segmenter::new(VadConfig {
+            silence_ms: 400,
+            ..VadConfig::default()
+        });
+        let mut pcm = tone(500);
+        pcm.extend(silence(1_000));
+        pcm.extend(tone(500));
+        pcm.extend(silence(1_000));
+        assert_eq!(run(&mut seg, &pcm).len(), 2);
+    }
+
+    #[test]
+    fn pure_silence_and_clicks_yield_nothing() {
+        let mut seg = Segmenter::new(VadConfig::default());
+        let mut pcm = silence(2_000);
+        pcm.extend(tone(40));
+        pcm.extend(silence(2_000));
+        assert!(run(&mut seg, &pcm).is_empty());
+        assert!(seg.finish().is_none());
+    }
+
+    #[test]
+    fn caps_utterance_length() {
+        let mut seg = Segmenter::new(VadConfig {
+            silence_ms: 800,
+            max_utterance_ms: 2_000,
+        });
+        let out = run(&mut seg, &tone(5_000));
+        assert!(!out.is_empty());
+        assert!(
+            out.iter()
+                .all(|u| u.len() as u32 * 1000 / SAMPLE_RATE <= 2_100)
+        );
+    }
+
+    #[test]
+    fn finish_flushes_trailing_speech() {
+        let mut seg = Segmenter::new(VadConfig::default());
+        assert!(run(&mut seg, &tone(600)).is_empty());
+        assert!(seg.finish().is_some());
+    }
+}
