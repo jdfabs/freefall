@@ -32,7 +32,40 @@ impl Default for VadConfig {
     }
 }
 
+/// Event reported by a segmenter while audio is pushed.
+#[derive(Clone, Debug, PartialEq)]
+pub enum VadEvent {
+    /// Speech was confirmed (early signal, e.g. for barge-in).
+    SpeechStart,
+    /// A complete utterance (16 kHz mono samples).
+    Utterance(Vec<f32>),
+}
+
+/// Common interface of the energy and Silero segmenters.
+pub trait UtteranceSegmenter: Send {
+    /// Feed samples; returns the events produced by this input, in order.
+    fn push_events(&mut self, samples: &[f32]) -> Vec<VadEvent>;
+    /// Feed samples; returns only the completed utterances.
+    fn push(&mut self, samples: &[f32]) -> Vec<Vec<f32>> {
+        self.push_events(samples)
+            .into_iter()
+            .filter_map(|e| match e {
+                VadEvent::Utterance(u) => Some(u),
+                VadEvent::SpeechStart => None,
+            })
+            .collect()
+    }
+    /// Flush a trailing utterance at end of stream.
+    fn finish(&mut self) -> Option<Vec<f32>>;
+    /// Drop any partial utterance.
+    fn reset(&mut self);
+}
+
+/// Voiced frames after which the energy segmenter reports `SpeechStart` (120 ms).
+const START_FRAMES: u32 = 6;
+
 pub struct Segmenter {
+    announced: bool,
     cfg: VadConfig,
     pending: Vec<f32>,
     preroll: VecDeque<f32>,
@@ -53,6 +86,7 @@ fn rms(frame: &[f32]) -> f32 {
 impl Segmenter {
     pub fn new(cfg: VadConfig) -> Self {
         Self {
+            announced: false,
             cfg,
             pending: Vec::new(),
             preroll: VecDeque::new(),
@@ -70,20 +104,26 @@ impl Segmenter {
         self.preroll.clear();
         self.utterance.clear();
         self.in_speech = false;
+        self.announced = false;
         self.voiced_frames = 0;
         self.silent_frames = 0;
     }
 
-    /// Feed samples; returns every utterance completed by this input.
-    pub fn push(&mut self, samples: &[f32]) -> Vec<Vec<f32>> {
+    /// Feed samples; returns speech-start and utterance events in order.
+    pub fn push_events(&mut self, samples: &[f32]) -> Vec<VadEvent> {
         self.pending.extend_from_slice(samples);
         let mut done = Vec::new();
         let mut offset = 0;
         while self.pending.len() - offset >= FRAME_SAMPLES {
             let frame: Vec<f32> = self.pending[offset..offset + FRAME_SAMPLES].to_vec();
             offset += FRAME_SAMPLES;
-            if let Some(utt) = self.frame(&frame) {
-                done.push(utt);
+            let utt = self.frame(&frame);
+            if self.in_speech && !self.announced && self.voiced_frames >= START_FRAMES {
+                self.announced = true;
+                done.push(VadEvent::SpeechStart);
+            }
+            if let Some(utt) = utt {
+                done.push(VadEvent::Utterance(utt));
             }
         }
         self.pending.drain(..offset);
@@ -146,6 +186,7 @@ impl Segmenter {
         let voiced = self.voiced_frames;
         let utt = self.end_utterance();
         self.in_speech = true;
+        self.announced = true;
         self.utterance = overlap;
         self.voiced_frames = voiced.min(overlap_len as u32 / FRAME_SAMPLES as u32);
         utt
@@ -155,10 +196,23 @@ impl Segmenter {
         let voiced_ms = self.voiced_frames * FRAME_MS;
         let utt = std::mem::take(&mut self.utterance);
         self.in_speech = false;
+        self.announced = false;
         self.voiced_frames = 0;
         self.silent_frames = 0;
         self.preroll.clear();
         (voiced_ms >= MIN_SPEECH_MS && !utt.is_empty()).then_some(utt)
+    }
+}
+
+impl UtteranceSegmenter for Segmenter {
+    fn push_events(&mut self, samples: &[f32]) -> Vec<VadEvent> {
+        Segmenter::push_events(self, samples)
+    }
+    fn finish(&mut self) -> Option<Vec<f32>> {
+        Segmenter::finish(self)
+    }
+    fn reset(&mut self) {
+        Segmenter::reset(self)
     }
 }
 

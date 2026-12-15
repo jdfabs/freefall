@@ -1,5 +1,6 @@
 //! Local speech-to-text dictation: microphone -> energy VAD -> external STT command -> text.
 
+mod silero;
 mod vad;
 mod wav;
 
@@ -15,7 +16,9 @@ use std::{
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use crate::{options::Options, wake::MicStream};
-use vad::{Segmenter, VadConfig};
+pub use silero::{SileroConfig, SileroSegmenter, SileroVad, make_segmenter};
+use vad::VadConfig;
+pub use vad::{UtteranceSegmenter, VadEvent};
 
 /// Upper bound for one STT command run.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
@@ -125,7 +128,7 @@ fn spawn_with(cfg: SttConfig, mut mic: MicStream) -> (DictationHandle, mpsc::Rec
     let flag = paused.clone();
     let cur_epoch = epoch.clone();
     let capture = tokio::spawn(async move {
-        let mut seg = Segmenter::new(VadConfig {
+        let mut seg = silero::make_segmenter(&VadConfig {
             silence_ms: cfg.silence_ms,
             max_utterance_ms: cfg.max_utterance_ms,
         });
