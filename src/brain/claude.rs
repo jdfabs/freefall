@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     backend::Backend,
+    brain::jev,
     brain::local::{LocalClient, coords_note, denormalise_command},
     ink::Tone,
     options::{Brain as BrainKind, LocalCoords, Options},
@@ -436,7 +437,7 @@ enum Model {
 
 impl Model {
     fn new(opts: &Options) -> Result<Self> {
-        Ok(if opts.brain == BrainKind::Local {
+        Ok(if opts.uses_local_model() {
             Self::Http(LocalClient::new(opts)?)
         } else {
             Self::Cli(Box::new(Claude::spawn(&opts.claude_model)?))
@@ -488,6 +489,7 @@ struct Brain<'a> {
     trace: &'a Trace,
     sink: Sink<'a>,
     model: Option<Model>,
+    jev: Option<jev::Session>,
 }
 
 impl Brain<'_> {
@@ -510,6 +512,9 @@ impl Brain<'_> {
             Some(Model::Cli(c)) if c.turns >= MAX_TURNS_PER_CHILD => self.model = None,
             Some(Model::Http(c)) => c.reset(),
             _ => {}
+        }
+        if let Some(j) = &mut self.jev {
+            j.reset();
         }
     }
 
@@ -534,8 +539,14 @@ impl Brain<'_> {
         } else {
             ""
         };
-        let local = self.opts.brain == BrainKind::Local;
-        let tag = if local { "LOCAL" } else { "CLAUDE" };
+        let local = self.opts.uses_local_model();
+        let tag = if self.jev.is_some() {
+            "JEV"
+        } else if local {
+            "LOCAL"
+        } else {
+            "CLAUDE"
+        };
         let norm = local && self.opts.local_coords == LocalCoords::Norm1000;
         let coords = if norm {
             coords_note(self.opts.local_coords)
@@ -554,32 +565,73 @@ impl Brain<'_> {
             } else {
                 "image/jpeg"
             };
-            let content = vec![
-                json!({"type":"image","source":{"type":"base64","media_type":media,"data":STANDARD.encode(&frame)}}),
-                json!({"type":"text","text":match coords {
-                    Some(c) => format!("Screenshot is {size} pixels. {c} {note}"),
-                    None => format!("Screenshot is {size} pixels. {note}"),
-                }}),
-            ];
-            self.status(backend, "Thinking…", Tone::Info).await;
             let t1 = Instant::now();
-            let mut reply = self.ask(content).await?;
-            let mut parsed = parse_reply(&reply);
-            while let Err(e) = &parsed {
-                bad += 1;
-                ensure!(
-                    bad <= MAX_BAD_REPLIES,
-                    "The model kept sending invalid replies"
-                );
-                let feedback = format!(
-                    "Your reply was not valid ({e:#}). Answer with only the JSON object {{\"say\",\"commands\",\"done\"}}."
-                );
-                reply = self
-                    .ask(vec![json!({"type":"text","text":feedback})])
-                    .await?;
-                parsed = parse_reply(&reply);
+            // System-1 first: pick a labelled element, or fall through with the candidates.
+            let mut preset: Option<Reply> = None;
+            let mut listing = String::new();
+            if let Some(j) = self.jev.as_mut() {
+                match j.step(&frame, &shown, sent, screen).await {
+                    jev::Step::Act {
+                        say,
+                        command,
+                        done,
+                        decision,
+                        ..
+                    } => {
+                        println!(
+                            "[JEV] {}",
+                            serde_json::to_string(&decision).unwrap_or_default()
+                        );
+                        preset = Some(Reply {
+                            say,
+                            commands: command.into_iter().collect(),
+                            done,
+                        });
+                    }
+                    jev::Step::Escalate { reason, candidates } => {
+                        println!("[JEV] escalating: {}", reason.as_str());
+                        listing = jev::candidate_prompt(&candidates, screen, norm);
+                    }
+                }
             }
-            let reply = parsed?;
+            let resolved = preset.is_some();
+            let reply = if let Some(reply) = preset {
+                reply
+            } else {
+                let note_text = if listing.is_empty() {
+                    note.clone()
+                } else {
+                    format!("{note}\n{listing}")
+                };
+                let content = vec![
+                    json!({"type":"image","source":{"type":"base64","media_type":media,"data":STANDARD.encode(&frame)}}),
+                    json!({"type":"text","text":match coords {
+                        Some(c) => format!("Screenshot is {size} pixels. {c} {note_text}"),
+                        None => format!("Screenshot is {size} pixels. {note_text}"),
+                    }}),
+                ];
+                self.status(backend, "Thinking…", Tone::Info).await;
+                let mut reply = self.ask(content).await?;
+                let mut parsed = parse_reply(&reply);
+                while let Err(e) = &parsed {
+                    bad += 1;
+                    ensure!(
+                        bad <= MAX_BAD_REPLIES,
+                        "The model kept sending invalid replies"
+                    );
+                    let feedback = format!(
+                        "Your reply was not valid ({e:#}). Answer with only the JSON object {{\"say\",\"commands\",\"done\"}}."
+                    );
+                    reply = self
+                        .ask(vec![json!({"type":"text","text":feedback})])
+                        .await?;
+                    parsed = parse_reply(&reply);
+                }
+                if let Some(j) = self.jev.as_mut() {
+                    j.escalated();
+                }
+                parsed?
+            };
             let model_ms = t1.elapsed().as_millis();
 
             let t2 = Instant::now();
@@ -598,12 +650,16 @@ impl Brain<'_> {
                     break;
                 }
                 let mut cmd = cmd.clone();
-                if norm {
+                if norm && !resolved {
                     denormalise_command(&mut cmd, sent);
                 }
-                let outcome = match validate_command(&cmd, sent) {
+                // System-1 commands are already in screen pixels.
+                let space = if resolved { screen } else { sent };
+                let outcome = match validate_command(&cmd, space) {
                     Ok(mut cmd) => {
-                        scale_command(&mut cmd, sent, screen);
+                        if !resolved {
+                            scale_command(&mut cmd, sent, screen);
+                        }
                         backend.execute(&cmd).await
                     }
                     Err(e) => Err(e),
@@ -670,6 +726,11 @@ async fn serve(
         trace,
         sink: Sink { observer },
         model: None,
+        jev: if opts.brain == BrainKind::Jev {
+            Some(jev::Session::new(opts)?)
+        } else {
+            None
+        },
     };
     loop {
         let request = tokio::select! {
@@ -701,7 +762,7 @@ async fn serve(
             return Ok(());
         };
         if let Err(e) = outcome {
-            let tag = if opts.brain == BrainKind::Local {
+            let tag = if opts.uses_local_model() {
                 "LOCAL"
             } else {
                 "CLAUDE"
