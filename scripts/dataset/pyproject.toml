@@ -1,0 +1,13 @@
+[project]
+name = "freefall-dataset"
+version = "0.1.0"
+description = "Build fine-tuning datasets from local freefall usage episodes"
+requires-python = ">=3.10"
+dependencies = ["pillow>=10"]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

@@ -1,0 +1,24 @@
+[project]
+name = "freefall-finetune"
+version = "0.1.0"
+description = "QLoRA fine-tuning, merge and GGUF export for the freefall local brain models (Qwen3.5 VLMs)"
+requires-python = ">=3.11"
+dependencies = [
+  "torch>=2.8",
+  "transformers>=5.0",
+  "peft>=0.17",
+  "bitsandbytes>=0.46",
+  "accelerate>=1.0",
+  "pillow",
+  "pyyaml",
+  "requests",
+  "huggingface_hub",
+  "torchvision",
+]
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

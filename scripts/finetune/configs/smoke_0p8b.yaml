@@ -1,0 +1,16 @@
+# Tiny smoke run on the smallest Qwen3.5 VLM. Not a quality run.
+model: Qwen/Qwen3.5-0.8B
+dataset: /Drives/M2_Data/finetune/data/ds
+kind: vlm_sft            # vlm_sft | chooser_sft
+out_dir: /Drives/M2_Data/finetune/out/smoke_0p8b
+seed: 0
+quant4: true
+lora: {r: 16, alpha: 32, dropout: 0.05}
+image_max_pixels: 313600  # ~ 560x560; bounds visual tokens (patch 16, merge 2 => 32 px per token)
+max_seq_len: 2048
+batch_size: 1
+grad_accum: 2
+lr: 2.0e-4
+max_steps: 6
+warmup_steps: 1
+vram_cap_gb: 9.5

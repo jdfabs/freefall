@@ -103,6 +103,25 @@ struct SessionConfig {
     hyprland_bindings: Option<bool>,
     wake_word: Option<WakeWordSetting>,
     actions: Actions,
+    record: crate::recorder::RecordConfig,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Brain {
+    Skydive,
+    Claude,
+    Local,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum LocalCoords {
+    /// The model answers in screenshot pixels.
+    #[default]
+    Pixels,
+    /// The model answers in 0-1000 normalised coordinates.
+    Norm1000,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ValueEnum)]
@@ -204,6 +223,47 @@ pub struct Options {
     pub no_wake_chimes: bool,
     #[arg(skip)]
     config_wake_word: WakeConfig,
+    /// Which model drives the desktop: the Skydive service, Claude through the `claude` CLI, or a local OpenAI-compatible server.
+    #[arg(long, value_enum, default_value = "skydive")]
+    pub brain: Brain,
+    /// Claude model alias or name for --brain claude.
+    #[arg(long, default_value = "haiku", value_name = "MODEL")]
+    pub claude_model: String,
+    /// Maximum observe/act steps per request for --brain claude and --brain local.
+    #[arg(long, default_value_t = 25, value_name = "N")]
+    pub claude_max_steps: u32,
+    /// Base URL of the OpenAI-compatible server for --brain local.
+    #[arg(long, default_value = "http://127.0.0.1:8091/v1", value_name = "URL")]
+    pub local_url: String,
+    /// Model name sent to the local server.
+    #[arg(long, default_value = "local", value_name = "MODEL")]
+    pub local_model: String,
+    /// Coordinate system the local model answers in.
+    #[arg(long, value_enum, default_value = "pixels")]
+    pub local_coords: LocalCoords,
+    /// Maximum tokens per local reply.
+    #[arg(long, default_value_t = 400, value_name = "N")]
+    pub local_max_tokens: u32,
+    /// Sampling temperature for the local model.
+    #[arg(long, default_value_t = 0.0, value_name = "T")]
+    pub local_temperature: f64,
+    /// Ask the local server for a JSON object response (response_format json_object).
+    #[arg(long)]
+    pub local_json_mode: bool,
+    /// Record usage episodes (screenshots, replies, outcomes) to disk for local models only. Off by default.
+    #[arg(long)]
+    pub record: bool,
+    /// With --record, also keep utterance audio, transcripts and corrections.
+    #[arg(long)]
+    pub record_audio: bool,
+    /// What to do when the focused window matches the privacy denylist.
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub record_privacy: Option<crate::recorder::PrivacyMode>,
+    /// Seconds within which a new request counts as re-asking the previous one.
+    #[arg(long, value_name = "SECONDS")]
+    pub record_reask_secs: Option<f64>,
+    #[arg(skip)]
+    pub(crate) config_record: crate::recorder::RecordConfig,
     /// Capture target.
     #[arg(long, value_enum, default_value = "sandbox")]
     pub mode: Mode,
@@ -346,6 +406,8 @@ impl Options {
         self.actions = config.actions;
         self.context = self.context.take().or(config.context);
         self.config_hyprland_bindings = config.hyprland_bindings;
+        config.record.validate()?;
+        self.config_record = config.record;
         if let Some(setting) = config.wake_word {
             let mut wake = WakeConfig::default();
             match setting {
@@ -379,7 +441,55 @@ impl Options {
         Ok(())
     }
 
+    /// Effective recording settings. Recording is refused for brains other than the local ones.
+    pub fn record_settings(&self) -> crate::recorder::RecordSettings {
+        crate::recorder::RecordSettings::resolve(self)
+    }
+
     pub fn validate(&self) -> Result<()> {
+        if self.record || self.record_audio {
+            ensure!(
+                self.brain != Brain::Claude,
+                "--record is refused with --brain claude: nothing from Claude is ever recorded. Use --brain local."
+            );
+            ensure!(
+                self.brain == Brain::Local,
+                "--record needs --brain local (usage data is only gathered from local models)"
+            );
+            ensure!(
+                self.record || !self.record_audio,
+                "--record-audio requires --record"
+            );
+        }
+        if let Some(secs) = self.record_reask_secs {
+            ensure!(
+                secs.is_finite() && secs > 0.0 && secs <= 3600.0,
+                "--record-reask-secs must be between 0 and 3600"
+            );
+        }
+        if self.brain != Brain::Skydive {
+            let name = if self.brain == Brain::Local {
+                "--brain local"
+            } else {
+                "--brain claude"
+            };
+            ensure!(
+                !self.ui
+                    && !self.mic
+                    && self.audio_input.is_none()
+                    && !self.wake_word_enabled()
+                    && !self.demo,
+                "{name} cannot be combined with --ui, --mic, --audio-input, --wake-word or --demo"
+            );
+            ensure!(
+                self.transport() == Transport::Rust,
+                "{name} requires --transport rust"
+            );
+            ensure!(self.claude_max_steps >= 1, "Use at least one step");
+            if self.brain == Brain::Local {
+                crate::brain::local::validate_options(self)?;
+            }
+        }
         ensure!(
             self.fps > 0.0
                 && self.fps <= 30.0
@@ -486,6 +596,9 @@ impl Options {
 
     pub fn limit(&self) -> Option<Duration> {
         self.timeout.map(Duration::from_secs_f64).or_else(|| {
+            if self.brain != Brain::Skydive {
+                return (!self.bar && !self.interactive).then_some(Duration::from_secs(120));
+            }
             (!self.ui && !self.bar && !self.wake_word_enabled()).then_some(Duration::from_secs(35))
         })
     }
@@ -646,6 +759,35 @@ pub fn ydotool_socket() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn local_brain_options_are_validated() -> anyhow::Result<()> {
+        let ok = Options::try_parse_from([
+            "freefall",
+            "--brain",
+            "local",
+            "--local-coords",
+            "norm1000",
+        ])?;
+        assert_eq!(ok.local_url, "http://127.0.0.1:8091/v1");
+        assert_eq!(ok.local_max_tokens, 400);
+        assert!(ok.validate().is_ok());
+        for bad in [
+            vec!["--ui"],
+            vec!["--mic"],
+            vec!["--demo"],
+            vec!["--transport", "chrome"],
+            vec!["--local-max-tokens", "0"],
+            vec!["--local-url", " "],
+            vec!["--claude-max-steps", "0"],
+        ] {
+            let mut args = vec!["freefall", "--brain", "local"];
+            args.extend(bad.iter());
+            let opts = Options::try_parse_from(args)?;
+            assert!(opts.validate().is_err(), "{bad:?}");
+        }
+        Ok(())
+    }
+
     use super::*;
 
     #[test]
