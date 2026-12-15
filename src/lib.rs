@@ -16,6 +16,7 @@ mod overlay;
 mod process;
 pub mod protocol;
 mod readback;
+pub mod recorder;
 mod renderer;
 mod sandbox;
 pub mod session;

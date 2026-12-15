@@ -24,8 +24,11 @@ use crate::{
     backend::Backend,
     brain::local::{LocalClient, coords_note, denormalise_command},
     ink::Tone,
-    options::{Brain as BrainKind, LocalCoords, Options},
+    options::{Brain as BrainKind, LocalCoords, Mode, Options},
     protocol::{Screen, Trace},
+    recorder::{
+        Executed, Finish, OpenInfo, Recorder, Size, Source, StepInput, Timings, Validation,
+    },
     session::{ConnectionState, ControlCommand, SessionEvent},
 };
 
@@ -483,7 +486,21 @@ impl Sink<'_> {
     }
 }
 
+/// Short stable id of the system prompt, stored with every recorded step.
+fn prompt_version() -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(SYSTEM_PROMPT.as_bytes());
+    format!(
+        "p-{}",
+        digest[..4]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    )
+}
+
 struct Brain<'a> {
+    rec: Recorder,
     opts: &'a Options,
     trace: &'a Trace,
     sink: Sink<'a>,
@@ -523,6 +540,19 @@ impl Brain<'_> {
         }
     }
 
+    /// Captures the frame that followed the last action and attaches it to the pending step.
+    async fn record_aftermath(&mut self, backend: &Backend, sent: Screen) {
+        if !self.rec.enabled() {
+            return;
+        }
+        sleep(Duration::from_millis(250)).await;
+        if let Ok(jpeg) = backend.capture.jpeg().await
+            && let Ok(frame) = fit_frame(jpeg, sent)
+        {
+            self.rec.attach_next_frame(&frame);
+        }
+    }
+
     async fn request(&mut self, backend: &mut Backend, request: &str) -> Result<()> {
         self.begin_request();
         let screen = backend.screen;
@@ -549,6 +579,9 @@ impl Brain<'_> {
             let t0 = Instant::now();
             let frame = fit_frame(backend.capture.jpeg().await?, sent)?;
             let capture_ms = t0.elapsed().as_millis();
+            // This capture is also the frame that followed the previous step's action.
+            self.rec.attach_next_frame(&frame);
+            let window = self.rec.window().await;
             let media = if frame.starts_with(&[0x89, b'P']) {
                 "image/png"
             } else {
@@ -579,6 +612,7 @@ impl Brain<'_> {
                     .await?;
                 parsed = parse_reply(&reply);
             }
+            let raw_text = reply;
             let reply = parsed?;
             let model_ms = t1.elapsed().as_millis();
 
@@ -589,8 +623,13 @@ impl Brain<'_> {
                 println!("[{tag}] {}", reply.say);
             }
             let mut problems = Vec::new();
+            let rec_on = self.rec.enabled();
+            let mut sent_cmds = Vec::new();
+            let mut executed = Vec::new();
+            let mut rejections = Vec::new();
             let limits = check_reply_limits(&reply.commands);
             if let Err(e) = &limits {
+                rejections.push(format!("{e:#}"));
                 problems.push(format!("{e:#}; no commands were run"));
             }
             for (i, cmd) in reply.commands.iter().enumerate() {
@@ -601,12 +640,26 @@ impl Brain<'_> {
                 if norm {
                     denormalise_command(&mut cmd, sent);
                 }
+                if rec_on {
+                    sent_cmds.push(cmd.clone());
+                }
                 let outcome = match validate_command(&cmd, sent) {
                     Ok(mut cmd) => {
                         scale_command(&mut cmd, sent, screen);
-                        backend.execute(&cmd).await
+                        let result = backend.execute(&cmd).await;
+                        if rec_on {
+                            executed.push(Executed {
+                                command: cmd,
+                                ok: result.is_ok(),
+                                error: result.as_ref().err().map(|e| format!("{e:#}")),
+                            });
+                        }
+                        result
                     }
-                    Err(e) => Err(e),
+                    Err(e) => {
+                        rejections.push(format!("{e:#}"));
+                        Err(e)
+                    }
                 };
                 if let Err(e) = outcome {
                     problems.push(format!("command {i} ({cmd}) failed: {e:#}"));
@@ -629,7 +682,32 @@ impl Brain<'_> {
                 "[{tag}] step {step}: capture {capture_ms} ms, model {model_ms} ms, execute {exec_ms} ms, {} commands",
                 reply.commands.len()
             );
+            if rec_on {
+                self.rec.record_step(
+                    &frame,
+                    &window,
+                    StepInput {
+                        reply_raw: Some(raw_text),
+                        commands: sent_cmds,
+                        validation: Validation {
+                            ok: rejections.is_empty(),
+                            rejections,
+                        },
+                        executed,
+                        timings: Timings {
+                            capture: Some(capture_ms as u64),
+                            prompt: None,
+                            model: Some(model_ms as u64),
+                            execute: Some(exec_ms as u64),
+                            total: Some(t0.elapsed().as_millis() as u64),
+                        },
+                        ..StepInput::default()
+                    },
+                );
+            }
             if reply.done && problems.is_empty() {
+                self.record_aftermath(backend, sent).await;
+                self.rec.finish_request(Finish::Done);
                 return Ok(());
             }
             note = if problems.is_empty() {
@@ -646,6 +724,7 @@ impl Brain<'_> {
                 sleep(Duration::from_millis(250)).await;
             }
         }
+        self.record_aftermath(backend, sent).await;
         self.status(backend, "Stopped: step limit reached", Tone::Warning)
             .await;
         Ok(())
@@ -665,7 +744,29 @@ async fn serve(
     observer: Option<&mpsc::UnboundedSender<SessionEvent>>,
     cancel: &CancellationToken,
 ) -> Result<()> {
+    let rec = Recorder::open(
+        opts,
+        OpenInfo {
+            prompt_version: prompt_version(),
+            screen: Size {
+                w: backend.screen.width,
+                h: backend.screen.height,
+            },
+            sent: {
+                let sent = sent_screen(backend.screen);
+                Size {
+                    w: sent.width,
+                    h: sent.height,
+                }
+            },
+            sandbox: opts.mode == Mode::Sandbox,
+        },
+    )?;
+    if let Some(dir) = rec.dir() {
+        println!("[REC] Recording local-model episodes to {}", dir.display());
+    }
     let mut brain = Brain {
+        rec,
         opts,
         trace,
         sink: Sink { observer },
@@ -679,6 +780,11 @@ async fn serve(
         let Some(request) = request else {
             return Ok(());
         };
+        if let Some(message) = brain.rec.command(request.trim()) {
+            println!("[REC] {message}");
+            brain.status(backend, &message, Tone::Info).await;
+            continue;
+        }
         match request.trim() {
             "" => continue,
             "/quit" => return Ok(()),
@@ -691,6 +797,7 @@ async fn serve(
             }
             _ => {}
         }
+        brain.rec.begin_request(request.trim(), Source::Typed);
         let outcome = tokio::select! {
             () = cancel.cancelled() => None,
             outcome = brain.request(backend, request.trim()) => Some(outcome),
@@ -698,6 +805,7 @@ async fn serve(
         // Always clear held buttons and modifiers, including after errors and cancel.
         release_all(backend).await;
         let Some(outcome) = outcome else {
+            brain.rec.finish_request(Finish::Stopped);
             return Ok(());
         };
         if let Err(e) = outcome {

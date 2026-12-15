@@ -103,6 +103,7 @@ struct SessionConfig {
     hyprland_bindings: Option<bool>,
     wake_word: Option<WakeWordSetting>,
     actions: Actions,
+    record: crate::recorder::RecordConfig,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ValueEnum)]
@@ -249,6 +250,20 @@ pub struct Options {
     /// Ask the local server for a JSON object response (response_format json_object).
     #[arg(long)]
     pub local_json_mode: bool,
+    /// Record usage episodes (screenshots, replies, outcomes) to disk for local models only. Off by default.
+    #[arg(long)]
+    pub record: bool,
+    /// With --record, also keep utterance audio, transcripts and corrections.
+    #[arg(long)]
+    pub record_audio: bool,
+    /// What to do when the focused window matches the privacy denylist.
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub record_privacy: Option<crate::recorder::PrivacyMode>,
+    /// Seconds within which a new request counts as re-asking the previous one.
+    #[arg(long, value_name = "SECONDS")]
+    pub record_reask_secs: Option<f64>,
+    #[arg(skip)]
+    pub(crate) config_record: crate::recorder::RecordConfig,
     /// Capture target.
     #[arg(long, value_enum, default_value = "sandbox")]
     pub mode: Mode,
@@ -391,6 +406,8 @@ impl Options {
         self.actions = config.actions;
         self.context = self.context.take().or(config.context);
         self.config_hyprland_bindings = config.hyprland_bindings;
+        config.record.validate()?;
+        self.config_record = config.record;
         if let Some(setting) = config.wake_word {
             let mut wake = WakeConfig::default();
             match setting {
@@ -424,7 +441,32 @@ impl Options {
         Ok(())
     }
 
+    /// Effective recording settings. Recording is refused for brains other than the local ones.
+    pub fn record_settings(&self) -> crate::recorder::RecordSettings {
+        crate::recorder::RecordSettings::resolve(self)
+    }
+
     pub fn validate(&self) -> Result<()> {
+        if self.record || self.record_audio {
+            ensure!(
+                self.brain != Brain::Claude,
+                "--record is refused with --brain claude: nothing from Claude is ever recorded. Use --brain local."
+            );
+            ensure!(
+                self.brain == Brain::Local,
+                "--record needs --brain local (usage data is only gathered from local models)"
+            );
+            ensure!(
+                self.record || !self.record_audio,
+                "--record-audio requires --record"
+            );
+        }
+        if let Some(secs) = self.record_reask_secs {
+            ensure!(
+                secs.is_finite() && secs > 0.0 && secs <= 3600.0,
+                "--record-reask-secs must be between 0 and 3600"
+            );
+        }
         if self.brain != Brain::Skydive {
             let name = if self.brain == Brain::Local {
                 "--brain local"
