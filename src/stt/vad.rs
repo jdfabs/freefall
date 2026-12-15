@@ -14,6 +14,8 @@ const NOISE_FACTOR: f32 = 3.0;
 const PREROLL_MS: u32 = 300;
 /// Utterances with less voiced audio than this are discarded as clicks.
 const MIN_SPEECH_MS: u32 = 160;
+/// Audio repeated at the start of the next utterance when the max length cuts speech.
+const OVERLAP_MS: u32 = 300;
 
 #[derive(Clone, Debug)]
 pub struct VadConfig {
@@ -127,10 +129,26 @@ impl Segmenter {
         }
         let too_long =
             self.utterance.len() as u32 / (SAMPLE_RATE / 1000) >= self.cfg.max_utterance_ms;
-        if self.silent_frames * FRAME_MS >= self.cfg.silence_ms || too_long {
+        if self.silent_frames * FRAME_MS >= self.cfg.silence_ms {
             return self.end_utterance();
         }
+        if too_long {
+            return self.split_utterance();
+        }
         None
+    }
+
+    /// Cut a continuous utterance at the length limit, carrying the last
+    /// `OVERLAP_MS` into the next one so a word on the boundary is not lost.
+    fn split_utterance(&mut self) -> Option<Vec<f32>> {
+        let overlap_len = ((SAMPLE_RATE * OVERLAP_MS / 1000) as usize).min(self.utterance.len());
+        let overlap = self.utterance[self.utterance.len() - overlap_len..].to_vec();
+        let voiced = self.voiced_frames;
+        let utt = self.end_utterance();
+        self.in_speech = true;
+        self.utterance = overlap;
+        self.voiced_frames = voiced.min(overlap_len as u32 / FRAME_SAMPLES as u32);
+        utt
     }
 
     fn end_utterance(&mut self) -> Option<Vec<f32>> {
@@ -221,6 +239,24 @@ mod tests {
             out.iter()
                 .all(|u| u.len() as u32 * 1000 / SAMPLE_RATE <= 2_100)
         );
+    }
+
+    #[test]
+    fn max_length_split_carries_overlap() {
+        let mut seg = Segmenter::new(VadConfig {
+            silence_ms: 800,
+            max_utterance_ms: 2_000,
+        });
+        // A ramp makes the repeated audio identifiable.
+        let pcm: Vec<f32> = tone(5_000)
+            .iter()
+            .enumerate()
+            .map(|(i, s)| s * (1.0 + i as f32 * 1e-6))
+            .collect();
+        let out = run(&mut seg, &pcm);
+        assert!(out.len() >= 2);
+        let n = (SAMPLE_RATE * OVERLAP_MS / 1000) as usize;
+        assert_eq!(out[0][out[0].len() - n..], out[1][..n]);
     }
 
     #[test]
