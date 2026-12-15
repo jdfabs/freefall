@@ -237,6 +237,10 @@ pub struct Options {
     /// Print voice latency measurements to stderr.
     #[arg(long)]
     pub voice_debug: bool,
+    /// Mute the microphone while replies are spoken (for speakers without echo cancellation)
+    /// instead of letting the user interrupt by speaking.
+    #[arg(long, requires = "voice_out")]
+    pub no_barge_in: bool,
     #[arg(skip)]
     config_wake_word: WakeConfig,
     /// Which model drives the desktop: the Skydive service or Claude through the `claude` CLI.

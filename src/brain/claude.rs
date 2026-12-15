@@ -27,6 +27,7 @@ use crate::{
     protocol::{Screen, Trace},
     session::{ConnectionState, ControlCommand, SessionEvent},
     stt::DictationHandle,
+    voice::{Speaker, TtsConfig},
 };
 
 const SYSTEM_PROMPT: &str = include_str!("prompt.txt");
@@ -38,8 +39,13 @@ const MAX_BAD_REPLIES: u32 = 3;
 const VOICE_PREFIX: char = '\u{1}';
 /// Utterances closer together than this are merged into one request.
 const VOICE_DEBOUNCE: Duration = Duration::from_millis(1500);
+/// Shorter merge window when replies are spoken, so the conversation feels immediate.
+const VOICE_DEBOUNCE_SPOKEN: Duration = Duration::from_millis(350);
 
-/// A lone "stop" or "cancel" heard while idle has nothing to stop and is ignored.
+/// Request that cancels whatever is running; ignored while idle.
+const STOP_REQUEST: &str = "/stop";
+
+/// A lone "stop" or "cancel" is a command, not a request.
 fn ignored_utterance(text: &str) -> bool {
     let word: String = text
         .chars()
@@ -61,6 +67,9 @@ pub async fn forward_voice(
             return;
         };
         if ignored_utterance(&first) {
+            if !first.trim().is_empty() && tx.send(STOP_REQUEST.into()).await.is_err() {
+                return;
+            }
             continue;
         }
         let mut text = first.trim().to_owned();
@@ -516,6 +525,7 @@ struct Brain<'a> {
     trace: &'a Trace,
     sink: Sink<'a>,
     claude: Option<Claude>,
+    speaker: Option<Speaker>,
 }
 
 impl Brain<'_> {
@@ -604,6 +614,9 @@ impl Brain<'_> {
                 self.status(backend, &reply.say, Tone::Info).await;
                 self.sink.event(SessionEvent::Reply(reply.say.clone()));
                 println!("[CLAUDE] {}", reply.say);
+                if let Some(speaker) = &self.speaker {
+                    speaker.speak(&reply.say);
+                }
             }
             let mut problems = Vec::new();
             let limits = check_reply_limits(&reply.commands);
@@ -679,23 +692,52 @@ async fn serve(
     cancel: &CancellationToken,
     mic: Option<&DictationHandle>,
 ) -> Result<()> {
+    let speaker = opts
+        .voice_out
+        .then(|| Speaker::new(TtsConfig::from_options(opts)));
     let mut brain = Brain {
         opts,
         trace,
         sink: Sink { observer },
         claude: None,
+        speaker: speaker.clone(),
     };
-    loop {
-        let request = tokio::select! {
-            _ = cancel.cancelled() => return Ok(()),
-            request = requests.recv() => request,
-        };
-        let Some(request) = request else {
-            return Ok(());
+    // Barge-in: the moment the user starts talking, replies stop being spoken.
+    let barge_in = match (&speaker, mic) {
+        (Some(speaker), Some(mic)) if !opts.no_barge_in => {
+            let speaker = speaker.clone();
+            let mut starts = mic.speech_starts();
+            Some(tokio::spawn(async move {
+                while starts.changed().await.is_ok() {
+                    if speaker.is_speaking() {
+                        speaker.stop();
+                    }
+                }
+            }))
+        }
+        _ => None,
+    };
+    // Without barge-in the mic is muted while Claude acts or speaks; with it, only while acting
+    // silently (no spoken reply to interrupt, and no preemption is needed either).
+    let keep_mic_open = barge_in.is_some();
+    let mut next: Option<String> = None;
+    let result = 'serve: loop {
+        let request = match next.take() {
+            Some(request) => request,
+            None => {
+                let request = tokio::select! {
+                    _ = cancel.cancelled() => break 'serve Ok(()),
+                    request = requests.recv() => request,
+                };
+                let Some(request) = request else {
+                    break 'serve Ok(());
+                };
+                request
+            }
         };
         match request.trim() {
-            "" => continue,
-            "/quit" => return Ok(()),
+            "" | STOP_REQUEST => continue,
+            "/quit" => break 'serve Ok(()),
             "/clear" => {
                 backend
                     .execute(&json!({"type":"annotations.clear"}))
@@ -709,8 +751,11 @@ async fn serve(
             Some(text) => (text.trim().to_owned(), true),
             None => (request.trim().to_owned(), false),
         };
-        // The mic stays off while Claude acts so it does not hear actions or chimes.
-        if let Some(mic) = mic {
+        // A new request replaces anything still being spoken.
+        if let Some(speaker) = &speaker {
+            speaker.stop();
+        }
+        if let Some(mic) = mic.filter(|_| !keep_mic_open) {
             mic.pause();
         }
         if spoken {
@@ -719,17 +764,37 @@ async fn serve(
                 .status(backend, &format!("Heard: {request}"), Tone::Info)
                 .await;
         }
+        let mut interrupted = false;
         let outcome = tokio::select! {
             () = cancel.cancelled() => None,
             outcome = brain.request(backend, &request) => Some(outcome),
+            // Speaking again (or typing) while Claude works cancels the running request.
+            newer = requests.recv(), if keep_mic_open || !spoken => {
+                interrupted = true;
+                match newer {
+                    Some(newer) => next = Some(newer),
+                    None => next = Some("/quit".into()),
+                }
+                Some(Ok(()))
+            }
         };
-        if let Some(mic) = mic {
+        if interrupted {
+            // The abandoned exchange cannot be resumed; start a fresh child next time.
+            brain.claude = None;
+            if let Some(speaker) = &speaker {
+                speaker.stop();
+            }
+        } else if let (Some(speaker), true) = (&speaker, !keep_mic_open) {
+            // Half-duplex: keep the mic muted until the reply has been spoken.
+            speaker.wait_idle().await;
+        }
+        if let Some(mic) = mic.filter(|_| !keep_mic_open) {
             mic.resume();
         }
         // Always clear held buttons and modifiers, including after errors and cancel.
         release_all(backend).await;
         let Some(outcome) = outcome else {
-            return Ok(());
+            break 'serve Ok(());
         };
         if let Err(e) = outcome {
             eprintln!("[CLAUDE] {e:#}");
@@ -740,7 +805,14 @@ async fn serve(
                 let _ = o.send(SessionEvent::Log(format!("Claude error: {e:#}")));
             });
         }
+    };
+    if let Some(task) = barge_in {
+        task.abort();
     }
+    if let Some(speaker) = &speaker {
+        speaker.stop();
+    }
+    result
 }
 
 /// Handles each request string in order until the channel closes or `/quit` arrives.
@@ -809,7 +881,12 @@ fn start_voice(opts: &Options, tx: &mpsc::Sender<String>) -> Result<Option<Dicta
         return Ok(None);
     }
     let (handle, utterances) = crate::stt::spawn_dictation(opts)?;
-    tokio::spawn(forward_voice(utterances, tx.clone(), VOICE_DEBOUNCE));
+    let debounce = if opts.voice_out {
+        VOICE_DEBOUNCE_SPOKEN
+    } else {
+        VOICE_DEBOUNCE
+    };
+    tokio::spawn(forward_voice(utterances, tx.clone(), debounce));
     println!("[READY] Listening: speak a request.");
     Ok(Some(handle))
 }
@@ -1017,12 +1094,12 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         let task = tokio::spawn(forward_voice(utt_rx, tx, Duration::from_millis(80)));
         utt_tx.send("Stop.".into()).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap(), STOP_REQUEST);
         utt_tx.send("Okay, go to YouTube".into()).await.unwrap();
         utt_tx
             .send("and open the first video.".into())
             .await
             .unwrap();
-        utt_tx.send("Cancel".into()).await.unwrap();
         let merged = rx.recv().await.unwrap();
         assert_eq!(
             merged,
