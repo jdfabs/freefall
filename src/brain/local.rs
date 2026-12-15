@@ -19,7 +19,7 @@ pub struct LocalClient {
     model: String,
     max_tokens: u32,
     temperature: f64,
-    json_mode: bool,
+    json_schema: bool,
     history: Vec<String>,
     /// Messages of the step in flight (user turn, then bad reply and feedback pairs).
     current: Vec<Value>,
@@ -36,7 +36,7 @@ impl LocalClient {
             model: opts.local_model.clone(),
             max_tokens: opts.local_max_tokens,
             temperature: opts.local_temperature,
-            json_mode: opts.local_json_mode,
+            json_schema: !opts.no_local_json_schema,
             history: Vec::new(),
             current: Vec::new(),
             last_reply: None,
@@ -66,7 +66,15 @@ impl LocalClient {
                 .push(json!({"role":"user","content":to_openai_content(&content)}));
         }
         let body = self.payload(system);
-        let reply = self.post(&body).await?;
+        let reply = match self.post(&body).await {
+            // A server that cannot compile the schema answers 400; retry once without it.
+            Err(e) if self.json_schema && format!("{e:#}").starts_with("Local model error 400") => {
+                self.json_schema = false;
+                let body = self.payload(system);
+                self.post(&body).await?
+            }
+            other => other?,
+        };
         self.last_reply = Some(reply.clone());
         Ok(reply)
     }
@@ -86,8 +94,9 @@ impl LocalClient {
             "stream": false,
             "chat_template_kwargs": {"enable_thinking": false},
         });
-        if self.json_mode {
-            body["response_format"] = json!({"type":"json_object"});
+        if self.json_schema {
+            body["response_format"] = json!({"type":"json_schema","json_schema":{
+                "name":"reply","strict":true,"schema":reply_schema()}});
         }
         body
     }
@@ -117,6 +126,33 @@ impl LocalClient {
 }
 
 /// Converts Claude-format content blocks to OpenAI chat content parts.
+/// JSON schema for a reply. `done` is optional (missing means false).
+pub fn reply_schema() -> Value {
+    json!({
+        "type":"object",
+        "properties":{
+            "say":{"type":"string"},
+            "commands":{"type":"array","items":{
+                "type":"object",
+                "properties":{
+                    "type":{"type":"string","enum":super::claude::COMMANDS},
+                    "x":{"type":"number"},"y":{"type":"number"},
+                    "button":{"type":"string"},"count":{"type":"integer"},
+                    "from":{"type":"object"},"to":{"type":"object"},
+                    "dx":{"type":"number"},"dy":{"type":"number"},
+                    "text":{"type":"string"},"key":{"type":"string"},
+                    "seconds":{"type":"number"},"tool":{"type":"string"},
+                    "points":{"type":"array"},"color":{"type":"string"},
+                    "size":{"type":"number"}
+                },
+                "required":["type"]
+            }},
+            "done":{"type":"boolean"}
+        },
+        "required":["say","commands"]
+    })
+}
+
 pub fn to_openai_content(blocks: &[Value]) -> Vec<Value> {
     blocks
         .iter()
@@ -302,7 +338,11 @@ mod tests {
         let port = listener.local_addr()?.port();
         let server = tokio::spawn(async move {
             let mut bodies = Vec::new();
-            for reply in ["<think>x</think>first", "second"] {
+            for (code, reply) in [
+                (400, "bad"),
+                (200, "<think>x</think>first"),
+                (200, "second"),
+            ] {
                 let (mut sock, _) = listener.accept().await?;
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 8192];
@@ -326,19 +366,12 @@ mod tests {
                 };
                 bodies.push(serde_json::from_str::<Value>(&body)?);
                 let payload = json!({"choices":[{"message":{"content":reply}}]}).to_string();
-                sock.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}", payload.len()).as_bytes()).await?;
+                sock.write_all(format!("HTTP/1.1 {code} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}", payload.len()).as_bytes()).await?;
             }
             anyhow::Ok(bodies)
         });
         let url = format!("http://127.0.0.1:{port}/v1");
-        let opts = Options::try_parse_from([
-            "freefall",
-            "--brain",
-            "local",
-            "--local-url",
-            &url,
-            "--local-json-mode",
-        ])?;
+        let opts = Options::try_parse_from(["freefall", "--brain", "local", "--local-url", &url])?;
         let mut client = LocalClient::new(&opts)?;
         let image = json!({"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"QUJD"}});
         let reply = client
@@ -355,10 +388,16 @@ mod tests {
             json!({"role":"system","content":"SYS"})
         );
         assert_eq!(bodies[0]["messages"][1]["content"][0]["type"], "image_url");
-        assert_eq!(bodies[0]["response_format"]["type"], "json_object");
+        assert_eq!(bodies[0]["response_format"]["type"], "json_schema");
+        assert_eq!(
+            bodies[0]["response_format"]["json_schema"]["schema"]["required"],
+            json!(["say", "commands"])
+        );
+        assert!(bodies[1].get("response_format").is_none());
+        assert!(bodies[2].get("response_format").is_none());
         assert_eq!(bodies[0]["chat_template_kwargs"]["enable_thinking"], false);
         assert_eq!(bodies[0]["stream"], false);
-        let retry = bodies[1]["messages"].as_array().unwrap();
+        let retry = bodies[2]["messages"].as_array().unwrap();
         assert_eq!(retry.len(), 4);
         assert_eq!(retry[2], json!({"role":"assistant","content":"first"}));
         Ok(())

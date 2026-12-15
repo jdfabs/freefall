@@ -117,9 +117,9 @@ pub enum Brain {
 #[serde(rename_all = "lowercase")]
 pub enum LocalCoords {
     /// The model answers in screenshot pixels.
-    #[default]
     Pixels,
     /// The model answers in 0-1000 normalised coordinates.
+    #[default]
     Norm1000,
 }
 
@@ -238,7 +238,7 @@ pub struct Options {
     #[arg(long, default_value = "local", value_name = "MODEL")]
     pub local_model: String,
     /// Coordinate system the local model answers in.
-    #[arg(long, value_enum, default_value = "pixels")]
+    #[arg(long, value_enum, default_value = "norm1000")]
     pub local_coords: LocalCoords,
     /// Maximum tokens per local reply.
     #[arg(long, default_value_t = 400, value_name = "N")]
@@ -246,9 +246,9 @@ pub struct Options {
     /// Sampling temperature for the local model.
     #[arg(long, default_value_t = 0.0, value_name = "T")]
     pub local_temperature: f64,
-    /// Ask the local server for a JSON object response (response_format json_object).
+    /// Do not constrain local replies with a JSON schema (response_format json_schema).
     #[arg(long)]
-    pub local_json_mode: bool,
+    pub no_local_json_schema: bool,
     /// Capture target.
     #[arg(long, value_enum, default_value = "sandbox")]
     pub mode: Mode,
@@ -729,6 +729,8 @@ mod tests {
         assert_eq!(ok.local_url, "http://127.0.0.1:8091/v1");
         assert_eq!(ok.local_max_tokens, 400);
         assert!(ok.validate().is_ok());
+        let default = Options::try_parse_from(["freefall", "--brain", "local"])?;
+        assert_eq!(default.local_coords, LocalCoords::Norm1000);
         for bad in [
             vec!["--ui"],
             vec!["--mic"],

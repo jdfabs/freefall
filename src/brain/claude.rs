@@ -43,7 +43,7 @@ const MAX_SENT_WIDTH: u32 = 1280;
 /// Longest user request repeated in each step note, in characters.
 const MAX_NOTE_REQUEST: usize = 500;
 
-const COMMANDS: &[&str] = &[
+pub const COMMANDS: &[&str] = &[
     "computer.click",
     "computer.move",
     "computer.drag",
