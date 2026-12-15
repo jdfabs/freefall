@@ -217,7 +217,7 @@ pub struct Options {
     #[arg(long, value_name = "CMD", default_value = "voxtype -q transcribe")]
     pub stt_command: String,
     /// Silence in milliseconds that ends a dictated utterance.
-    #[arg(long, value_name = "MS", default_value_t = 800)]
+    #[arg(long, value_name = "MS", default_value_t = 1200)]
     pub stt_silence_ms: u32,
     #[arg(skip)]
     config_wake_word: WakeConfig,
@@ -408,12 +408,8 @@ impl Options {
     pub fn validate(&self) -> Result<()> {
         if self.brain == Brain::Claude {
             ensure!(
-                !self.ui
-                    && !self.mic
-                    && self.audio_input.is_none()
-                    && !self.wake_word_enabled()
-                    && !self.demo,
-                "--brain claude cannot be combined with --ui, --mic, --audio-input, --wake-word or --demo"
+                !self.ui && self.audio_input.is_none() && !self.wake_word_enabled() && !self.demo,
+                "--brain claude cannot be combined with --ui, --audio-input, --wake-word or --demo"
             );
             ensure!(
                 self.transport() == Transport::Rust,
@@ -536,7 +532,8 @@ impl Options {
     pub fn limit(&self) -> Option<Duration> {
         self.timeout.map(Duration::from_secs_f64).or_else(|| {
             if self.brain == Brain::Claude {
-                return (!self.bar && !self.interactive).then_some(Duration::from_secs(120));
+                return (!self.bar && !self.interactive && !self.mic)
+                    .then_some(Duration::from_secs(120));
             }
             (!self.ui && !self.bar && !self.wake_word_enabled()).then_some(Duration::from_secs(35))
         })

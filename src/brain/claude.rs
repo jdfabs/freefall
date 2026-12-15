@@ -26,6 +26,7 @@ use crate::{
     options::Options,
     protocol::{Screen, Trace},
     session::{ConnectionState, ControlCommand, SessionEvent},
+    stt::DictationHandle,
 };
 
 const SYSTEM_PROMPT: &str = include_str!("prompt.txt");
@@ -33,6 +34,57 @@ const TURN_TIMEOUT: Duration = Duration::from_secs(90);
 /// Restart the child after this many turns so image history cannot grow without bound.
 const MAX_TURNS_PER_CHILD: u32 = 40;
 const MAX_BAD_REPLIES: u32 = 3;
+/// Marks a request string that came from the microphone.
+const VOICE_PREFIX: char = '\u{1}';
+/// Utterances closer together than this are merged into one request.
+const VOICE_DEBOUNCE: Duration = Duration::from_millis(1500);
+
+/// A lone "stop" or "cancel" heard while idle has nothing to stop and is ignored.
+fn ignored_utterance(text: &str) -> bool {
+    let word: String = text
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect::<String>()
+        .to_lowercase();
+    matches!(word.as_str(), "stop" | "cancel" | "")
+}
+
+/// Merges utterances that arrive within `debounce` of each other into one request and
+/// forwards it (marked as spoken) to `tx`. Ends when either channel closes.
+pub async fn forward_voice(
+    mut utterances: mpsc::Receiver<String>,
+    tx: mpsc::Sender<String>,
+    debounce: Duration,
+) {
+    loop {
+        let Some(first) = utterances.recv().await else {
+            return;
+        };
+        if ignored_utterance(&first) {
+            continue;
+        }
+        let mut text = first.trim().to_owned();
+        let mut closed = false;
+        loop {
+            match timeout(debounce, utterances.recv()).await {
+                Ok(Some(next)) if !ignored_utterance(&next) => {
+                    text.push(' ');
+                    text.push_str(next.trim());
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    closed = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        if tx.send(format!("{VOICE_PREFIX}{text}")).await.is_err() || closed {
+            return;
+        }
+    }
+}
+
 /// Most commands one reply may contain.
 const MAX_COMMANDS: usize = 12;
 /// Most total waiting (seconds) one reply may request.
@@ -625,6 +677,7 @@ async fn serve(
     trace: &Trace,
     observer: Option<&mpsc::UnboundedSender<SessionEvent>>,
     cancel: &CancellationToken,
+    mic: Option<&DictationHandle>,
 ) -> Result<()> {
     let mut brain = Brain {
         opts,
@@ -652,10 +705,27 @@ async fn serve(
             }
             _ => {}
         }
+        let (request, spoken) = match request.trim().strip_prefix(VOICE_PREFIX) {
+            Some(text) => (text.trim().to_owned(), true),
+            None => (request.trim().to_owned(), false),
+        };
+        // The mic stays off while Claude acts so it does not hear actions or chimes.
+        if let Some(mic) = mic {
+            mic.pause();
+        }
+        if spoken {
+            println!("[HEARD] {request}");
+            brain
+                .status(backend, &format!("Heard: {request}"), Tone::Info)
+                .await;
+        }
         let outcome = tokio::select! {
             () = cancel.cancelled() => None,
-            outcome = brain.request(backend, request.trim()) => Some(outcome),
+            outcome = brain.request(backend, &request) => Some(outcome),
         };
+        if let Some(mic) = mic {
+            mic.resume();
+        }
         // Always clear held buttons and modifiers, including after errors and cancel.
         release_all(backend).await;
         let Some(outcome) = outcome else {
@@ -687,6 +757,7 @@ pub async fn run(
         &Trace::default(),
         None,
         &CancellationToken::new(),
+        None,
     )
     .await
 }
@@ -698,6 +769,7 @@ pub async fn run_cli(opts: &Options, mut backend: Backend, trace: Trace) -> Resu
     if !prompt.is_empty() {
         tx.send(prompt).await?;
     }
+    let dictation = start_voice(opts, &tx)?;
     if opts.interactive {
         println!("[READY] Enter a request, /clear to erase drawings, or /quit.");
         // A blocking Tokio stdin read would hold runtime shutdown open on SIGINT.
@@ -717,15 +789,29 @@ pub async fn run_cli(opts: &Options, mut backend: Backend, trace: Trace) -> Resu
     let limit = opts.limit();
     let cancel = CancellationToken::new();
     let result = tokio::select! {
-        r = serve(opts, &mut backend, rx, &trace, None, &cancel) => r,
+        r = serve(opts, &mut backend, rx, &trace, None, &cancel, dictation.as_ref()) => r,
         s = crate::interrupt() => s,
         () = async { match limit { Some(l) => sleep(l).await, None => std::future::pending().await } } => {
             println!("[TIMEOUT] Reached {}s", limit.map_or(0.0, |l| l.as_secs_f64()));
             Ok(())
         }
     };
+    if let Some(mic) = dictation {
+        mic.stop();
+    }
     backend.reset().await;
     result
+}
+
+/// With `--mic`, starts dictation and feeds merged utterances into `tx` as requests.
+fn start_voice(opts: &Options, tx: &mpsc::Sender<String>) -> Result<Option<DictationHandle>> {
+    if !opts.mic {
+        return Ok(None);
+    }
+    let (handle, utterances) = crate::stt::spawn_dictation(opts)?;
+    tokio::spawn(forward_voice(utterances, tx.clone(), VOICE_DEBOUNCE));
+    println!("[READY] Listening: speak a request.");
+    Ok(Some(handle))
 }
 
 /// Control-bar entry point: `SubmitText` becomes a request, `Disconnect` or cancellation stops.
@@ -743,6 +829,7 @@ pub async fn run_controlled(
     if !prompt.is_empty() {
         tx.send(prompt).await?;
     }
+    let dictation = start_voice(opts, &tx)?;
     let forward = {
         let cancel = cancel.clone();
         async move {
@@ -767,12 +854,24 @@ pub async fn run_controlled(
     };
     let _ = observer.send(SessionEvent::State(ConnectionState::Connected));
     let serving = async {
-        let result = serve(opts, &mut backend, rx, &trace, Some(&observer), &cancel).await;
+        let result = serve(
+            opts,
+            &mut backend,
+            rx,
+            &trace,
+            Some(&observer),
+            &cancel,
+            dictation.as_ref(),
+        )
+        .await;
         // Ends the forwarder too, so `/quit` or a closed channel shuts down cleanly.
         cancel.cancel();
         result
     };
     let (result, ()) = tokio::join!(serving, forward);
+    if let Some(mic) = dictation {
+        mic.stop();
+    }
     backend.reset().await;
     let _ = observer.send(SessionEvent::State(ConnectionState::Disconnected));
     result
@@ -910,6 +1009,32 @@ mod tests {
         let mut ink = json!({"type":"computer.ink","points":["100,50","200,100"]});
         scale_command(&mut ink, sent, real);
         assert_eq!(ink["points"], json!(["200,100", "400,200"]));
+    }
+
+    #[tokio::test]
+    async fn voice_utterances_are_merged_and_stop_is_ignored() {
+        let (utt_tx, utt_rx) = mpsc::channel(8);
+        let (tx, mut rx) = mpsc::channel(8);
+        let task = tokio::spawn(forward_voice(utt_rx, tx, Duration::from_millis(80)));
+        utt_tx.send("Stop.".into()).await.unwrap();
+        utt_tx.send("Okay, go to YouTube".into()).await.unwrap();
+        utt_tx
+            .send("and open the first video.".into())
+            .await
+            .unwrap();
+        utt_tx.send("Cancel".into()).await.unwrap();
+        let merged = rx.recv().await.unwrap();
+        assert_eq!(
+            merged,
+            format!("{VOICE_PREFIX}Okay, go to YouTube and open the first video.")
+        );
+        utt_tx.send("scroll down".into()).await.unwrap();
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            format!("{VOICE_PREFIX}scroll down")
+        );
+        drop(utt_tx);
+        task.await.unwrap();
     }
 
     #[test]
