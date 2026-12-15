@@ -1,6 +1,6 @@
 # Episode format (schema version 1)
 
-Local only. One directory per session: `~/.local/share/freefall/episodes/<session-id>/` (dir mode 0700, files 0600).
+Local only, local models only (`--brain local`, `--brain jev`). Recording is refused with `--brain claude`: nothing from Claude (replies, commands, reasoning) is ever stored. One directory per session: `~/.local/share/freefall/episodes/<session-id>/` (dir mode 0700, files 0600).
 Never uploaded, never committed.
 
 ```
@@ -13,7 +13,7 @@ Never uploaded, never committed.
 ```
 
 ## meta.json
-`{"schema":1,"session_id":str,"started_unix_ms":int,"freefall_version":str,"brain":"claude|local|jev","model":str|null,"prompt_version":str,"record_audio":bool,"screen":{"w":int,"h":int}}`
+`{"schema":1,"session_id":str,"started_unix_ms":int,"freefall_version":str,"brain":"local|jev","model":str|null,"prompt_version":str,"record_audio":bool,"screen":{"w":int,"h":int}}`
 
 ## steps.jsonl record
 Fields (all present; null when unknown):
@@ -28,10 +28,11 @@ Fields (all present; null when unknown):
 - `reply_raw`: str; `commands`: list of parsed command objects in sent-image pixel coordinates exactly as the model emitted them after parse (before scaling to screen)
 - `validation`: `{"ok":bool,"rejections":[str]}`
 - `chooser`: null or `{"chosen":str|null,"probs":{id:float},"confidence":float,"none_fits":bool}`
-- `escalation`: null or `{"reason":str,"to_brain":str}`
+- `escalation`: null or `{"reason":str,"to_brain":"claude|local"}`
 - `executed`: list of `{"command":object,"ok":bool,"error":str|null}` (screen-pixel commands)
 - `timings_ms`: `{"capture","prompt","model","execute","total"}` (ints, nullable)
-- `label_source`: `"claude" | "local-model" | "jev-chooser" | "user"` – who produced `commands`
+- `label_source`: `"local-model" | "jev-chooser" | "user" | "none"` – who produced `commands`; `none` for escalated-to-Claude steps
+- `escalated_no_label`: bool; true when a jev step escalated to Claude. Such a step stores ONLY the local chooser decision (candidates, chooser, escalation reason); `reply_raw` null, `commands` [] and `executed` [] are never filled from Claude output. Escalation to the local VLM is recorded as a normal local-model step.
 - `outcome`: filled at end of request by an `outcome` line (below), not inline
 
 ## outcome records (same file, `"kind":"outcome"`)
