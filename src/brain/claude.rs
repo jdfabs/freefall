@@ -22,8 +22,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     backend::Backend,
+    brain::local::{LocalClient, coords_note, denormalise_command},
     ink::Tone,
-    options::Options,
+    options::{Brain as BrainKind, LocalCoords, Options},
     protocol::{Screen, Trace},
     session::{ConnectionState, ControlCommand, SessionEvent},
 };
@@ -427,6 +428,29 @@ impl Claude {
     }
 }
 
+/// The model behind the decision loop: the `claude` CLI or a local HTTP server.
+enum Model {
+    Cli(Box<Claude>),
+    Http(LocalClient),
+}
+
+impl Model {
+    fn new(opts: &Options) -> Result<Self> {
+        Ok(if opts.brain == BrainKind::Local {
+            Self::Http(LocalClient::new(opts)?)
+        } else {
+            Self::Cli(Box::new(Claude::spawn(&opts.claude_model)?))
+        })
+    }
+
+    async fn ask(&mut self, content: Vec<Value>) -> Result<String> {
+        match self {
+            Self::Cli(c) => c.ask(content).await,
+            Self::Http(c) => c.ask(SYSTEM_PROMPT, content).await,
+        }
+    }
+}
+
 impl Drop for Claude {
     fn drop(&mut self) {
         let _ = self.child.start_kill();
@@ -463,29 +487,29 @@ struct Brain<'a> {
     opts: &'a Options,
     trace: &'a Trace,
     sink: Sink<'a>,
-    claude: Option<Claude>,
+    model: Option<Model>,
 }
 
 impl Brain<'_> {
     async fn ask(&mut self, content: Vec<Value>) -> Result<String> {
-        if self.claude.is_none() {
-            self.claude = Some(Claude::spawn(&self.opts.claude_model)?);
+        if self.model.is_none() {
+            self.model = Some(Model::new(self.opts)?);
         }
-        let result = self.claude.as_mut().unwrap().ask(content).await;
-        if result.is_err() {
-            self.claude = None;
+        let result = self.model.as_mut().unwrap().ask(content).await;
+        // The CLI child is restarted after an error; the HTTP client is stateless
+        // apart from its rolling history, which stays valid.
+        if result.is_err() && matches!(self.model, Some(Model::Cli(_))) {
+            self.model = None;
         }
         result
     }
 
     /// Restarts the child between requests (never mid-request) so history stays bounded.
     fn begin_request(&mut self) {
-        if self
-            .claude
-            .as_ref()
-            .is_some_and(|c| c.turns >= MAX_TURNS_PER_CHILD)
-        {
-            self.claude = None;
+        match &mut self.model {
+            Some(Model::Cli(c)) if c.turns >= MAX_TURNS_PER_CHILD => self.model = None,
+            Some(Model::Http(c)) => c.reset(),
+            _ => {}
         }
     }
 
@@ -510,6 +534,14 @@ impl Brain<'_> {
         } else {
             ""
         };
+        let local = self.opts.brain == BrainKind::Local;
+        let tag = if local { "LOCAL" } else { "CLAUDE" };
+        let norm = local && self.opts.local_coords == LocalCoords::Norm1000;
+        let coords = if norm {
+            coords_note(self.opts.local_coords)
+        } else {
+            None
+        };
         let goal = format!("User request: {shown}{ellipsis}");
         let mut note = goal.clone();
         let mut bad = 0;
@@ -524,7 +556,10 @@ impl Brain<'_> {
             };
             let content = vec![
                 json!({"type":"image","source":{"type":"base64","media_type":media,"data":STANDARD.encode(&frame)}}),
-                json!({"type":"text","text":format!("Screenshot is {size} pixels. {note}")}),
+                json!({"type":"text","text":match coords {
+                    Some(c) => format!("Screenshot is {size} pixels. {c} {note}"),
+                    None => format!("Screenshot is {size} pixels. {note}"),
+                }}),
             ];
             self.status(backend, "Thinking…", Tone::Info).await;
             let t1 = Instant::now();
@@ -534,7 +569,7 @@ impl Brain<'_> {
                 bad += 1;
                 ensure!(
                     bad <= MAX_BAD_REPLIES,
-                    "Claude kept sending invalid replies"
+                    "The model kept sending invalid replies"
                 );
                 let feedback = format!(
                     "Your reply was not valid ({e:#}). Answer with only the JSON object {{\"say\",\"commands\",\"done\"}}."
@@ -551,7 +586,7 @@ impl Brain<'_> {
             if !reply.say.is_empty() {
                 self.status(backend, &reply.say, Tone::Info).await;
                 self.sink.event(SessionEvent::Reply(reply.say.clone()));
-                println!("[CLAUDE] {}", reply.say);
+                println!("[{tag}] {}", reply.say);
             }
             let mut problems = Vec::new();
             let limits = check_reply_limits(&reply.commands);
@@ -562,7 +597,11 @@ impl Brain<'_> {
                 if limits.is_err() {
                     break;
                 }
-                let outcome = match validate_command(cmd, sent) {
+                let mut cmd = cmd.clone();
+                if norm {
+                    denormalise_command(&mut cmd, sent);
+                }
+                let outcome = match validate_command(&cmd, sent) {
                     Ok(mut cmd) => {
                         scale_command(&mut cmd, sent, screen);
                         backend.execute(&cmd).await
@@ -582,12 +621,12 @@ impl Brain<'_> {
             release_all(backend).await;
             let exec_ms = t2.elapsed().as_millis();
             self.trace.record(
-                "claude.step",
+                if local { "local.step" } else { "claude.step" },
                 &json!({"step":step,"capture_ms":capture_ms,"model_ms":model_ms,"exec_ms":exec_ms,
                     "commands":reply.commands.len(),"problems":problems.len(),"done":reply.done}),
             );
             println!(
-                "[CLAUDE] step {step}: capture {capture_ms} ms, model {model_ms} ms, execute {exec_ms} ms, {} commands",
+                "[{tag}] step {step}: capture {capture_ms} ms, model {model_ms} ms, execute {exec_ms} ms, {} commands",
                 reply.commands.len()
             );
             if reply.done && problems.is_empty() {
@@ -630,7 +669,7 @@ async fn serve(
         opts,
         trace,
         sink: Sink { observer },
-        claude: None,
+        model: None,
     };
     loop {
         let request = tokio::select! {
@@ -662,7 +701,12 @@ async fn serve(
             return Ok(());
         };
         if let Err(e) = outcome {
-            eprintln!("[CLAUDE] {e:#}");
+            let tag = if opts.brain == BrainKind::Local {
+                "LOCAL"
+            } else {
+                "CLAUDE"
+            };
+            eprintln!("[{tag}] {e:#}");
             brain
                 .status(backend, &format!("Error: {e:#}"), Tone::Error)
                 .await;

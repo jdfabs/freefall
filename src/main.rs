@@ -26,7 +26,7 @@ async fn run_async(opts: Options) -> Result<()> {
     }
     let trace = Trace::open(opts.trace.as_deref())?;
     let backend = Backend::open(&opts).await?;
-    if opts.brain == freefall::options::Brain::Claude {
+    if opts.brain != freefall::options::Brain::Skydive {
         return freefall::brain::claude::run_cli(&opts, backend, trace).await;
     }
     match opts.transport() {

@@ -538,7 +538,7 @@ fn start_session(
                 return;
             }
         };
-        let ended = if session_opts.brain == crate::options::Brain::Claude {
+        let ended = if session_opts.brain != crate::options::Brain::Skydive {
             crate::brain::claude::run_controlled(
                 &session_opts,
                 backend,
