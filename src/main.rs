@@ -21,6 +21,9 @@ async fn run_async(opts: Options) -> Result<()> {
     if opts.demo {
         return freefall::demo::run(&opts).await;
     }
+    if opts.stt_test {
+        return freefall::stt::run_test(&opts).await;
+    }
     if opts.wake_word_enabled() {
         return freefall::wake::run_headless(opts).await;
     }
