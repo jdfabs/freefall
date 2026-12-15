@@ -151,17 +151,19 @@ def main(out: Path):
         sid = f"sess-jev-{i}"
         steps = [
             {"req": 0, "text": f"click save {i}", "k": 2},
-            {"req": 1, "text": f"click menu {i}", "k": 3},
+            {"req": 1, "text": f"click menu {i}", "k": 2},                      # wrong pick, rated bad
             {"req": 2, "text": f"hard request {i}", "k": None, "escalated": True},   # escalated_no_label
             {"req": 3, "text": "my password hunter2", "k": 0, "privacy": "redacted"},
             {"req": 4, "text": f"press ok {i}", "k": 0, "privacy": "skipped_shot"},
             {"req": 5, "text": f"bad validation {i}", "k": 0, "validation": {"ok": False, "rejections": ["off-screen"]}},
             {"req": 6, "text": f"empty {i}", "k": None, "commands": []},
+            {"req": 7, "text": f"click menu {i}", "k": 3, "label": "user"},   # user redo of req 1
         ]
         outs = [
             {"type": "rated", "value": "good", "request_id": 0},
             sc(0, 0),
             {"type": "rated", "value": "bad", "request_id": 1},
+            {"type": "rated", "value": "good", "request_id": 7},
             {"type": "correction", "value": "utt1", "request_id": 1, "detail": f"click menu {i}"},
         ]
         write_session(root=out, sid=sid, brain="jev", steps=steps, outcomes=outs,
