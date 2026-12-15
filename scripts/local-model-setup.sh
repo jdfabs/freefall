@@ -2,7 +2,7 @@
 # Install and serve a local vision model for `freefall --brain local`.
 #
 # usage: scripts/local-model-setup.sh <install|serve|stop|status>
-#   MODEL=9b-q4 (default) | 4b-q6 (faster, needs less VRAM) | 4b-q8
+#   MODEL=4b-q6 (default, fastest, least VRAM) | 9b-q4 (more accurate JSON) | 4b-q8
 #
 # Environment:
 #   FREEFALL_LLAMA_DIR  llama.cpp checkout   (default ~/.local/share/freefall/llama.cpp)
@@ -12,7 +12,7 @@
 #   CTX                 context size         (default 8192)
 set -euo pipefail
 
-MODEL=${MODEL:-9b-q4}
+MODEL=${MODEL:-4b-q6}
 LLAMA_DIR=${FREEFALL_LLAMA_DIR:-$HOME/.local/share/freefall/llama.cpp}
 MODELS=${FREEFALL_MODELS:-$HOME/models}
 CUDA_HOME=${CUDA_HOME:-/opt/cuda}
