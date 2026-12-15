@@ -9,12 +9,13 @@ Unofficial Linux and Android client for Skydive.
 - `src/bin/freefall-rtc/` implements H.264, Opus and the negotiated channel. `src/bin/freefall-wayland.rs` provides persistent input devices scoped to the selected compositor.
 - `src/backend/` owns capture and input. `src/renderer.rs` keeps Cairo and Pango on a rendering thread. `src/ink.rs` draws on the sandbox or the transparent Wayland layer in `src/overlay.rs`.
 - `src/brain/claude.rs` is the optional decision loop (`--brain claude`, or `--brain local` via `src/brain/local.rs`, an OpenAI-compatible HTTP client) that reuses `Backend::execute`.
+- `src/recorder/` is the opt-in usage recorder for local models (`--record`, off by default): episode store, privacy denylist and outcome labels. `src/bin/freefall-data.rs` lists, reviews and deletes episodes; `examples/make_episodes.rs` writes sample ones. See `docs/recording.md` and `docs/episode-format.md`.
 - `docs/protocol.md` records observed service behavior. The Rust acceptance drivers under `examples/` (`headless`, `ui_lifecycle`, `voice` and `replay`) exercise the compiled binaries on private Wayland, Chrome and audio sessions. `examples/replay.rs` is restricted to private headless Sway.
 - `flake.nix`, `justfile` and `.envrc` provide the Nix development shell, package and test recipes. Enter the shell at the checkout root to prepare the patched SCTP crate before calling Cargo.
 
 ## Invariants
 
-- Keep OAuth data, raw traces, recordings, virtual environments and proprietary app archives out of Git.
+- Keep episode data (`episodes/`, screenshots, utterance audio) out of Git and never upload it; record nothing from Claude. Keep OAuth data, raw traces, recordings, virtual environments and proprietary app archives out of Git.
 - Pair `transport.dcid = 0` with an ordered, pre-negotiated SCTP channel with ID 0 and an empty label. The private SCTP patch assumes this channel exists. Retain the early-message regression test on dependency updates.
 - Give every client event an `event_id` and `type`. Execute each ready command once. Result timestamps are integer monotonic microseconds.
 - Keep `computer.text` for typing and `computer.ink` for drawing. On Hyprland, described Super shortcuts are shared by default unless disabled via `--no-hyprland-bindings`, `--bar`, or `session.json`.

@@ -3,7 +3,7 @@ use anyhow::Result;
 use image::imageops::{self, FilterType};
 
 /// Mean absolute grayscale difference (0..1) above which the screen counts as changed.
-pub const CHANGE_THRESHOLD: f32 = 0.01;
+pub const CHANGE_THRESHOLD: f32 = 0.003;
 const THUMB_W: u32 = 64;
 const THUMB_H: u32 = 36;
 

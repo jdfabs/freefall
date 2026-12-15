@@ -9,3 +9,4 @@ result-*
 *.jsonl
 .envrc.local
 .envrc.override
+episodes/
