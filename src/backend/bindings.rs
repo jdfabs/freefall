@@ -35,7 +35,16 @@ fn shortcut(bind: &Value) -> Option<(u32, String)> {
     if description.is_empty() || description.len() > 100 || description.contains(char::is_control) {
         return None;
     }
-    let name = bind["key"].as_str()?.to_ascii_lowercase();
+    let mut name = bind["key"].as_str()?.to_ascii_lowercase();
+    if name.is_empty() {
+        // Keymaps that bind by keycode report no key name; workspace binds name the
+        // digit in their description ("Switch to workspace 3").
+        let digit = description
+            .rsplit_once("workspace ")
+            .map(|(_, n)| n.trim())
+            .filter(|n| n.len() == 1 && n.chars().all(|c| c.is_ascii_digit()))?;
+        name = digit.to_owned();
+    }
     let key = match name.as_str() {
         "return" => "enter",
         other => other,
@@ -72,6 +81,44 @@ fn shortcuts(binds: Vec<Value>) -> String {
     out
 }
 
+/// Shortcut list for small models: close, move-to-workspace and launcher binds
+/// first, capped in size.
+pub(crate) fn compact(shortcuts: &str, max_lines: usize, max_bytes: usize) -> String {
+    let rank = |line: &str| {
+        let d = line.split_once(" = ").map_or("", |(_, d)| d).to_lowercase();
+        if d.contains("close") {
+            0
+        } else if d.contains("workspace") && (d.contains("move") || d.contains("send")) {
+            1
+        } else if ["apps", "launch", "menu", "terminal", "browser", "search"]
+            .iter()
+            .any(|w| d.contains(w))
+        {
+            2
+        } else if d.contains("workspace") {
+            3
+        } else if ["full", "float", "focus", "minimi", "swap"]
+            .iter()
+            .any(|w| d.contains(w))
+        {
+            4
+        } else {
+            5
+        }
+    };
+    let mut lines: Vec<&str> = shortcuts.lines().collect();
+    lines.sort_by_key(|l| rank(l));
+    let mut out = String::new();
+    for line in lines.into_iter().take(max_lines) {
+        if out.len() + line.len() + 1 > max_bytes {
+            break;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,11 +139,24 @@ mod tests {
             json!({"modmask":64,"key":"Q","arg":"private"}),
             json!({"modmask":64,"key":"P","description":"Skip\nmultiple lines"}),
             json!({"modmask":4,"key":"L","description":"App command"}),
+            json!({"modmask":65,"key":"","description":"Move window to workspace 2"}),
+            json!({"modmask":64,"key":"","description":"Something else"}),
         ]);
         assert_eq!(
             text,
-            "cmd+3 = Focus workspace 3\ncmd+option+t = Toggle scratchpad\ncmd+shift+enter = Open terminal\n"
+            "cmd+3 = Focus workspace 3\ncmd+option+t = Toggle scratchpad\ncmd+shift+2 = Move window to workspace 2\ncmd+shift+enter = Open terminal\n"
         );
+    }
+
+    #[test]
+    fn compact_lists_close_move_and_launch_binds_first() {
+        let raw = "cmd+a = Select all\ncmd+space = Omarchy menu\ncmd+shift+3 = Move window to workspace 3\ncmd+3 = Switch to workspace 3\ncmd+w = Close window\n";
+        let out = compact(raw, 3, 1000);
+        assert_eq!(
+            out,
+            "cmd+w = Close window\ncmd+shift+3 = Move window to workspace 3\ncmd+space = Omarchy menu\n"
+        );
+        assert!(compact(raw, 10, 30).len() <= 30);
     }
 
     #[test]

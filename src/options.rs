@@ -249,6 +249,9 @@ pub struct Options {
     /// Do not constrain local replies with a JSON schema (response_format json_schema).
     #[arg(long)]
     pub no_local_json_schema: bool,
+    /// Let the local model think on the first step to write a better plan (slower).
+    #[arg(long)]
+    pub local_plan_thinking: bool,
     /// Capture target.
     #[arg(long, value_enum, default_value = "sandbox")]
     pub mode: Mode,

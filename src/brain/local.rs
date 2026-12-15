@@ -10,8 +10,8 @@ use crate::{
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-/// Earlier assistant replies kept as plain text (never old screenshots).
-const HISTORY_REPLIES: usize = 2;
+/// Token budget multiplier when the first step is allowed to think.
+const THINKING_TOKENS: u32 = 4;
 
 pub struct LocalClient {
     http: reqwest::Client,
@@ -20,7 +20,7 @@ pub struct LocalClient {
     max_tokens: u32,
     temperature: f64,
     json_schema: bool,
-    history: Vec<String>,
+    thinking: bool,
     /// Messages of the step in flight (user turn, then bad reply and feedback pairs).
     current: Vec<Value>,
     last_reply: Option<String>,
@@ -37,26 +37,30 @@ impl LocalClient {
             max_tokens: opts.local_max_tokens,
             temperature: opts.local_temperature,
             json_schema: !opts.no_local_json_schema,
-            history: Vec::new(),
+            thinking: false,
             current: Vec::new(),
             last_reply: None,
         })
     }
 
     pub fn reset(&mut self) {
-        self.history.clear();
+        self.thinking = false;
         self.current.clear();
         self.last_reply = None;
     }
 
+    /// Allows reasoning for the next request step only.
+    pub fn set_thinking(&mut self, on: bool) {
+        self.thinking = on;
+    }
+
+    /// Sends one step. A screenshot starts a fresh conversation: the progress log in
+    /// the text part is the model's only memory, so old replies and images are not
+    /// replayed.
     pub async fn ask(&mut self, system: &str, content: Vec<Value>) -> Result<String> {
         let has_image = content.iter().any(|b| b["type"] == "image");
         if has_image {
-            if let Some(reply) = self.last_reply.take() {
-                self.history.push(reply);
-                let excess = self.history.len().saturating_sub(HISTORY_REPLIES);
-                self.history.drain(..excess);
-            }
+            self.last_reply = None;
             self.current = vec![json!({"role":"user","content":to_openai_content(&content)})];
         } else {
             if let Some(bad) = self.last_reply.take() {
@@ -81,18 +85,14 @@ impl LocalClient {
 
     fn payload(&self, system: &str) -> Value {
         let mut messages = vec![json!({"role":"system","content":system})];
-        for reply in &self.history {
-            messages.push(json!({"role":"user","content":"(earlier step, screenshot omitted)"}));
-            messages.push(json!({"role":"assistant","content":reply}));
-        }
         messages.extend(self.current.iter().cloned());
         let mut body = json!({
             "model": self.model,
             "messages": messages,
-            "max_tokens": self.max_tokens,
+            "max_tokens": if self.thinking { self.max_tokens * THINKING_TOKENS } else { self.max_tokens },
             "temperature": self.temperature,
             "stream": false,
-            "chat_template_kwargs": {"enable_thinking": false},
+            "chat_template_kwargs": {"enable_thinking": self.thinking},
         });
         if self.json_schema {
             body["response_format"] = json!({"type":"json_schema","json_schema":{
@@ -125,8 +125,7 @@ impl LocalClient {
     }
 }
 
-/// Converts Claude-format content blocks to OpenAI chat content parts.
-/// JSON schema for a reply. `done` is optional (missing means false).
+/// JSON schema for a reply. `done` is required so the model must decide every step.
 pub fn reply_schema() -> Value {
     json!({
         "type":"object",
@@ -147,12 +146,14 @@ pub fn reply_schema() -> Value {
                 },
                 "required":["type"]
             }},
+            "plan":{"type":"array","items":{"type":"string"}},
             "done":{"type":"boolean"}
         },
-        "required":["say","commands"]
+        "required":["say","commands","done"]
     })
 }
 
+/// Converts Claude-format content blocks to OpenAI chat content parts.
 pub fn to_openai_content(blocks: &[Value]) -> Vec<Value> {
     blocks
         .iter()
@@ -303,6 +304,13 @@ mod tests {
     }
 
     #[test]
+    fn schema_requires_done_and_allows_a_plan() {
+        let schema = reply_schema();
+        assert_eq!(schema["required"], json!(["say", "commands", "done"]));
+        assert_eq!(schema["properties"]["plan"]["type"], "array");
+    }
+
+    #[test]
     fn strips_think_tags() {
         assert_eq!(strip_think("<think>a\nb</think>\n{\"x\":1}"), "{\"x\":1}");
         assert_eq!(strip_think("{\"x\":1}"), "{\"x\":1}");
@@ -391,7 +399,7 @@ mod tests {
         assert_eq!(bodies[0]["response_format"]["type"], "json_schema");
         assert_eq!(
             bodies[0]["response_format"]["json_schema"]["schema"]["required"],
-            json!(["say", "commands"])
+            json!(["say", "commands", "done"])
         );
         assert!(bodies[1].get("response_format").is_none());
         assert!(bodies[2].get("response_format").is_none());

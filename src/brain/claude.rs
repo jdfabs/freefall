@@ -21,10 +21,16 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    backend::Backend,
-    brain::local::{LocalClient, coords_note, denormalise_command},
+    backend::{Backend, bindings, capture},
+    brain::{
+        local::{LocalClient, coords_note, denormalise_command},
+        progress::{
+            Guard, NO_CLOSE_BUTTON, Outcome, Progress, frames_differ, implies_done,
+            is_close_request, is_corner_click, repeated_say, summarise_commands, thumbnail,
+        },
+    },
     ink::Tone,
-    options::{Brain as BrainKind, LocalCoords, Options},
+    options::{Brain as BrainKind, LocalCoords, Mode, Options},
     protocol::{Screen, Trace},
     session::{ConnectionState, ControlCommand, SessionEvent},
 };
@@ -67,6 +73,8 @@ pub struct Reply {
     pub commands: Vec<Value>,
     #[serde(default)]
     pub done: bool,
+    #[serde(default)]
+    pub plan: Vec<String>,
 }
 
 /// Extracts the first JSON object (or a bare command array) from a model reply.
@@ -85,6 +93,7 @@ pub fn parse_reply(text: &str) -> Result<Reply> {
             say: String::new(),
             commands,
             done: false,
+            plan: Vec::new(),
         },
         Value::Object(_) => serde_json::from_value(value)
             .context("Reply fields must be say (string), commands (array), done (bool)")?,
@@ -370,7 +379,7 @@ struct Claude {
 }
 
 impl Claude {
-    fn spawn(model: &str) -> Result<Self> {
+    fn spawn(model: &str, system: &str) -> Result<Self> {
         let mut child = Command::new("claude")
             .args(["-p", "--input-format", "stream-json"])
             .args(["--output-format", "stream-json", "--verbose"])
@@ -382,7 +391,7 @@ impl Claude {
                 "",
             ])
             .args(["--no-session-persistence", "--model", model])
-            .args(["--system-prompt", SYSTEM_PROMPT])
+            .args(["--system-prompt", system])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -435,18 +444,18 @@ enum Model {
 }
 
 impl Model {
-    fn new(opts: &Options) -> Result<Self> {
+    fn new(opts: &Options, system: &str) -> Result<Self> {
         Ok(if opts.brain == BrainKind::Local {
             Self::Http(LocalClient::new(opts)?)
         } else {
-            Self::Cli(Box::new(Claude::spawn(&opts.claude_model)?))
+            Self::Cli(Box::new(Claude::spawn(&opts.claude_model, system)?))
         })
     }
 
-    async fn ask(&mut self, content: Vec<Value>) -> Result<String> {
+    async fn ask(&mut self, system: &str, content: Vec<Value>) -> Result<String> {
         match self {
             Self::Cli(c) => c.ask(content).await,
-            Self::Http(c) => c.ask(SYSTEM_PROMPT, content).await,
+            Self::Http(c) => c.ask(system, content).await,
         }
     }
 }
@@ -485,17 +494,28 @@ impl Sink<'_> {
 
 struct Brain<'a> {
     opts: &'a Options,
+    hyprland: bool,
+    /// Base prompt plus the environment section, built once per session.
+    system: String,
     trace: &'a Trace,
     sink: Sink<'a>,
     model: Option<Model>,
 }
 
 impl Brain<'_> {
-    async fn ask(&mut self, content: Vec<Value>) -> Result<String> {
+    async fn ask(&mut self, content: Vec<Value>, thinking: bool) -> Result<String> {
         if self.model.is_none() {
-            self.model = Some(Model::new(self.opts)?);
+            self.model = Some(Model::new(self.opts, &self.system)?);
         }
-        let result = self.model.as_mut().unwrap().ask(content).await;
+        if let Some(Model::Http(c)) = &mut self.model {
+            c.set_thinking(thinking);
+        }
+        let result = self
+            .model
+            .as_mut()
+            .unwrap()
+            .ask(&self.system, content)
+            .await;
         // The CLI child is restarted after an error; the HTTP client is stateless
         // apart from its rolling history, which stays valid.
         if result.is_err() && matches!(self.model, Some(Model::Cli(_))) {
@@ -542,13 +562,20 @@ impl Brain<'_> {
         } else {
             None
         };
-        let goal = format!("User request: {shown}{ellipsis}");
-        let mut note = goal.clone();
+        let mut progress = Progress::new(&format!("User request: {shown}{ellipsis}"));
+        let close_request = self.hyprland && is_close_request(request);
+        let mut last_say: Option<String> = None;
+        let mut prev_thumb: Option<Vec<u8>> = None;
         let mut bad = 0;
         for step in 1..=self.opts.claude_max_steps {
             let t0 = Instant::now();
             let frame = fit_frame(backend.capture.jpeg().await?, sent)?;
             let capture_ms = t0.elapsed().as_millis();
+            let thumb = thumbnail(&frame);
+            if let (Some(a), Some(b)) = (&prev_thumb, &thumb) {
+                progress.observe_frame(frames_differ(a, b));
+            }
+            prev_thumb = thumb;
             let media = if frame.starts_with(&[0x89, b'P']) {
                 "image/png"
             } else {
@@ -556,14 +583,12 @@ impl Brain<'_> {
             };
             let content = vec![
                 json!({"type":"image","source":{"type":"base64","media_type":media,"data":STANDARD.encode(&frame)}}),
-                json!({"type":"text","text":match coords {
-                    Some(c) => format!("Screenshot is {size} pixels. {c} {note}"),
-                    None => format!("Screenshot is {size} pixels. {note}"),
-                }}),
+                json!({"type":"text","text":progress.render(step, self.opts.claude_max_steps, &size, coords)}),
             ];
             self.status(backend, "Thinking…", Tone::Info).await;
             let t1 = Instant::now();
-            let mut reply = self.ask(content).await?;
+            let thinking = local && self.opts.local_plan_thinking && step == 1;
+            let mut reply = self.ask(content, thinking).await?;
             let mut parsed = parse_reply(&reply);
             while let Err(e) = &parsed {
                 bad += 1;
@@ -575,41 +600,78 @@ impl Brain<'_> {
                     "Your reply was not valid ({e:#}). Answer with only the JSON object {{\"say\",\"commands\",\"done\"}}."
                 );
                 reply = self
-                    .ask(vec![json!({"type":"text","text":feedback})])
+                    .ask(vec![json!({"type":"text","text":feedback})], false)
                     .await?;
                 parsed = parse_reply(&reply);
             }
             let reply = parsed?;
             let model_ms = t1.elapsed().as_millis();
+            progress.set_plan(&reply.plan);
+            let done = reply.done || implies_done(&reply.commands);
 
             let t2 = Instant::now();
             if !reply.say.is_empty() {
-                self.status(backend, &reply.say, Tone::Info).await;
-                self.sink.event(SessionEvent::Reply(reply.say.clone()));
                 println!("[{tag}] {}", reply.say);
+                // A repeated sentence would only fill the speech queue.
+                if !repeated_say(&mut last_say, &reply.say) {
+                    self.status(backend, &reply.say, Tone::Info).await;
+                    self.sink.event(SessionEvent::Reply(reply.say.clone()));
+                }
+            }
+            let signature = if reply.commands.is_empty() {
+                String::new()
+            } else {
+                Value::Array(reply.commands.clone()).to_string()
+            };
+            let guard = if done {
+                Guard::Ok
+            } else {
+                progress.guard(&signature)
+            };
+            if guard == Guard::Stop {
+                println!("[{tag}] stuck: the model keeps repeating itself");
+                let text = "I'm stuck on that";
+                self.status(backend, text, Tone::Warning).await;
+                self.sink.event(SessionEvent::Reply(text.to_owned()));
+                return Ok(());
             }
             let mut problems = Vec::new();
+            let mut rejected = false;
+            if let Guard::Warn { repeated: true, .. } = guard {
+                problems.push("same commands as the previous step; not run".to_owned());
+                rejected = true;
+            }
             let limits = check_reply_limits(&reply.commands);
             if let Err(e) = &limits {
                 problems.push(format!("{e:#}; no commands were run"));
+                rejected = true;
             }
             for (i, cmd) in reply.commands.iter().enumerate() {
-                if limits.is_err() {
+                if limits.is_err() || !problems.is_empty() {
                     break;
                 }
                 let mut cmd = cmd.clone();
                 if norm {
                     denormalise_command(&mut cmd, sent);
                 }
-                let outcome = match validate_command(&cmd, sent) {
+                if close_request && is_corner_click(&cmd, sent.width, sent.height) {
+                    problems.push(NO_CLOSE_BUTTON.to_owned());
+                    rejected = true;
+                    break;
+                }
+                let valid = validate_command(&cmd, sent);
+                let outcome = match valid {
                     Ok(mut cmd) => {
                         scale_command(&mut cmd, sent, screen);
                         backend.execute(&cmd).await
                     }
-                    Err(e) => Err(e),
+                    Err(e) => {
+                        rejected = true;
+                        Err(e)
+                    }
                 };
                 if let Err(e) = outcome {
-                    problems.push(format!("command {i} ({cmd}) failed: {e:#}"));
+                    problems.push(format!("command {i} failed: {e:#}"));
                     if i + 1 < reply.commands.len() {
                         problems.push("remaining commands were not run".into());
                     }
@@ -620,28 +682,33 @@ impl Brain<'_> {
             // held key or button at this point is always left over and is released.
             release_all(backend).await;
             let exec_ms = t2.elapsed().as_millis();
+            let outcome = match (problems.is_empty(), rejected) {
+                (true, _) => Outcome::Succeeded,
+                (false, true) => Outcome::Rejected,
+                (false, false) => Outcome::Failed,
+            };
+            let detail: String = problems.join("; ").chars().take(160).collect();
+            progress.record(
+                summarise_commands(&reply.commands),
+                &reply.say,
+                outcome,
+                detail,
+            );
+            if let Guard::Warn { message, .. } = guard {
+                println!("[{tag}] guard: {message}");
+            }
             self.trace.record(
                 if local { "local.step" } else { "claude.step" },
                 &json!({"step":step,"capture_ms":capture_ms,"model_ms":model_ms,"exec_ms":exec_ms,
-                    "commands":reply.commands.len(),"problems":problems.len(),"done":reply.done}),
+                    "commands":reply.commands.len(),"problems":problems.len(),"done":done}),
             );
             println!(
                 "[{tag}] step {step}: capture {capture_ms} ms, model {model_ms} ms, execute {exec_ms} ms, {} commands",
                 reply.commands.len()
             );
-            if reply.done && problems.is_empty() {
+            if done && problems.is_empty() {
                 return Ok(());
             }
-            note = if problems.is_empty() {
-                format!(
-                    "{goal}. Commands ran. Continue, or set done true if the request is complete."
-                )
-            } else {
-                format!(
-                    "{goal}. Problems: {}. Fix and continue.",
-                    problems.join("; ")
-                )
-            };
             if !reply.commands.is_empty() {
                 sleep(Duration::from_millis(250)).await;
             }
@@ -650,6 +717,59 @@ impl Brain<'_> {
             .await;
         Ok(())
     }
+}
+
+fn is_hyprland(opts: &Options) -> bool {
+    opts.mode == Mode::Linux && capture::current_compositor() == capture::Compositor::Hyprland
+}
+
+/// Environment section for Hyprland, where windows have no title-bar buttons.
+pub fn hyprland_section(shortcuts: &str) -> String {
+    let mut out = String::from(
+        "\n\nEnvironment: this is Linux with the Hyprland tiling window manager (Omarchy). Windows have no title bars or close/minimise/maximise buttons; never click for them. Window management (close, move to workspace, focus, fullscreen, launch apps) uses keyboard shortcuts only. Press them with {\"type\":\"computer.hotkey\",\"keys\":[\"cmd\",\"w\"]} where cmd is the Super key.",
+    );
+    if shortcuts.is_empty() {
+        return out;
+    }
+    out.push_str(" Shortcuts:\n");
+    out.push_str(shortcuts);
+    let example = |needle: &str, request: &str, say: &str| {
+        shortcuts.lines().find_map(|line| {
+            let (chord, desc) = line.split_once(" = ")?;
+            desc.to_lowercase().contains(needle).then(|| {
+                let keys: Vec<String> = chord.split('+').map(|k| format!("\"{k}\"")).collect();
+                format!(
+                    "\nUser: \"{request}\" -> {{\"say\":\"{say}\",\"commands\":[{{\"type\":\"computer.hotkey\",\"keys\":[{}]}}],\"done\":true}}",
+                    keys.join(",")
+                )
+            })
+        })
+    };
+    let examples: Vec<String> = [
+        example("close window", "close this window", "Closing the window"),
+        example(
+            "move window to workspace 3",
+            "send this window to workspace 3",
+            "Moving the window to workspace 3",
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !examples.is_empty() {
+        out.push_str("Examples:");
+        out.extend(examples);
+    }
+    out
+}
+
+async fn system_prompt(opts: &Options) -> String {
+    let mut system = SYSTEM_PROMPT.to_owned();
+    if is_hyprland(opts) {
+        let raw = bindings::discover(opts).await.unwrap_or_default();
+        system.push_str(&hyprland_section(&bindings::compact(&raw, 40, 2400)));
+    }
+    system
 }
 
 /// Releases every held mouse button and modifier.
@@ -667,6 +787,8 @@ async fn serve(
 ) -> Result<()> {
     let mut brain = Brain {
         opts,
+        hyprland: is_hyprland(opts),
+        system: system_prompt(opts).await,
         trace,
         sink: Sink { observer },
         model: None,
@@ -995,5 +1117,24 @@ mod tests {
         ] {
             assert!(SYSTEM_PROMPT.contains(needle));
         }
+    }
+
+    #[test]
+    fn missing_done_parses_false_and_plan_is_kept() {
+        let r = parse_reply(r#"{"say":"x","commands":[],"plan":["a","b"]}"#).unwrap();
+        assert!(!r.done);
+        assert_eq!(r.plan, ["a", "b"]);
+    }
+
+    #[test]
+    fn hyprland_section_lists_binds_and_examples() {
+        let binds = "cmd+w = Close window\ncmd+shift+3 = Move window to workspace 3\n";
+        let text = hyprland_section(binds);
+        assert!(text.contains("no title bars"));
+        assert!(text.contains("cmd+w = Close window"));
+        assert!(text.contains(r#""keys":["cmd","w"]"#));
+        assert!(text.contains(r#""keys":["cmd","shift","3"]"#));
+        let bare = hyprland_section("");
+        assert!(bare.contains("no title bars") && !bare.contains("Shortcuts:"));
     }
 }
