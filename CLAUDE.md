@@ -8,7 +8,7 @@ Unofficial Linux and Android client for Skydive.
 - `src/native.rs` manages the local WebRTC process. `src/browser.rs` serves the embedded `src/ui.html` controls and the Chrome peer over loopback.
 - `src/bin/freefall-rtc/` implements H.264, Opus and the negotiated channel. `src/bin/freefall-wayland.rs` provides persistent input devices scoped to the selected compositor.
 - `src/backend/` owns capture and input. `src/renderer.rs` keeps Cairo and Pango on a rendering thread. `src/ink.rs` draws on the sandbox or the transparent Wayland layer in `src/overlay.rs`.
-- `src/brain/claude.rs` is the optional decision loop (`--brain claude`, or `--brain local` via `src/brain/local.rs`, an OpenAI-compatible HTTP client) that reuses `Backend::execute`. `docs/local-brain.md` covers the local model setup (`scripts/local-model-setup.sh`) and benchmark results.
+- `src/brain/claude.rs` is the optional decision loop (`--brain claude`, or `--brain local` via `src/brain/local.rs`, an OpenAI-compatible HTTP client) that reuses `Backend::execute`. `docs/local-brain.md` covers the local model setup (`scripts/local-model-setup.sh`) and benchmark results. `--brain jev` adds a System-1 label decider (`src/brain/jev.rs`, candidates from `src/brain/candidates.rs`); see `docs/jev-brain.md`.
 - `docs/protocol.md` records observed service behavior. The Rust acceptance drivers under `examples/` (`headless`, `ui_lifecycle`, `voice` and `replay`) exercise the compiled binaries on private Wayland, Chrome and audio sessions. `examples/replay.rs` is restricted to private headless Sway.
 - `flake.nix`, `justfile` and `.envrc` provide the Nix development shell, package and test recipes. Enter the shell at the checkout root to prepare the patched SCTP crate before calling Cargo.
 
