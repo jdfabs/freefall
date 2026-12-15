@@ -13,7 +13,10 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinHandle,
+};
 
 use crate::{options::Options, wake::MicStream};
 pub use silero::{SileroConfig, SileroSegmenter, SileroVad, make_segmenter};
@@ -61,6 +64,7 @@ pub fn parse_command(raw: &str) -> Result<Vec<String>> {
 pub struct DictationHandle {
     paused: Arc<AtomicBool>,
     epoch: Arc<AtomicU64>,
+    speech: watch::Sender<u64>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -75,6 +79,12 @@ impl DictationHandle {
 
     pub fn resume(&self) {
         self.paused.store(false, Ordering::SeqCst);
+    }
+
+    /// A counter that increments each time the user starts speaking. Unlike utterances it
+    /// fires as soon as speech is confirmed, which is what barge-in needs.
+    pub fn speech_starts(&self) -> watch::Receiver<u64> {
+        self.speech.subscribe()
     }
 
     /// Stop recording and release the microphone.
@@ -125,6 +135,8 @@ fn spawn_with(cfg: SttConfig, mut mic: MicStream) -> (DictationHandle, mpsc::Rec
         }
     });
 
+    let (speech, _) = watch::channel(0u64);
+    let speech_tx = speech.clone();
     let flag = paused.clone();
     let cur_epoch = epoch.clone();
     let capture = tokio::spawn(async move {
@@ -160,14 +172,10 @@ fn spawn_with(cfg: SttConfig, mut mic: MicStream) -> (DictationHandle, mpsc::Rec
                 if skip == chunk.len() {
                     continue;
                 }
-                for utt in seg.push(&chunk[skip..]) {
-                    queue(&job_tx, seen, utt);
-                }
+                dispatch(seg.push_events(&chunk[skip..]), &job_tx, seen, &speech_tx);
                 continue;
             }
-            for utt in seg.push(&chunk) {
-                queue(&job_tx, seen, utt);
-            }
+            dispatch(seg.push_events(&chunk), &job_tx, seen, &speech_tx);
         }
         if let Some(utt) = seg.finish() {
             // Backpressure is fine at end of stream: nothing is left to drain.
@@ -178,10 +186,25 @@ fn spawn_with(cfg: SttConfig, mut mic: MicStream) -> (DictationHandle, mpsc::Rec
         DictationHandle {
             paused,
             epoch,
+            speech,
             tasks: vec![capture, worker],
         },
         rx,
     )
+}
+
+fn dispatch(
+    events: Vec<VadEvent>,
+    job_tx: &mpsc::Sender<(u64, Vec<f32>)>,
+    epoch: u64,
+    speech: &watch::Sender<u64>,
+) {
+    for event in events {
+        match event {
+            VadEvent::SpeechStart => speech.send_modify(|n| *n += 1),
+            VadEvent::Utterance(utt) => queue(job_tx, epoch, utt),
+        }
+    }
 }
 
 /// Hand an utterance to the transcriber without ever blocking the capture loop.

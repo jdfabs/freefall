@@ -250,7 +250,8 @@ impl<P: ProbSource> UtteranceSegmenter for SileroSegmenter<P> {
 /// Segmenter for dictation: Silero when the model loads, else the energy VAD.
 /// `FREEFALL_VAD=energy` forces the energy VAD.
 pub fn make_segmenter(cfg: &VadConfig) -> Box<dyn UtteranceSegmenter> {
-    let forced_energy = std::env::var("FREEFALL_VAD").is_ok_and(|v| v == "energy");
+    // Unit tests feed synthetic tones, which the speech model rightly ignores.
+    let forced_energy = cfg!(test) || std::env::var("FREEFALL_VAD").is_ok_and(|v| v == "energy");
     if !forced_energy {
         match default_model_path() {
             Some(path) if path.exists() => match SileroVad::load(&path) {
