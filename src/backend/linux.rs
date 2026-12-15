@@ -190,6 +190,10 @@ impl Linux {
     fn hyprland(&self) -> bool {
         self.monitor.compositor == Compositor::Hyprland
     }
+    /// Pointer buttons and scrolling go through the freefall-wayland virtual pointer.
+    fn virtual_pointer(&self) -> bool {
+        self.sway() || self.hyprland()
+    }
     fn gnome(&self) -> bool {
         self.monitor.compositor == Compositor::GnomeWayland
     }
@@ -341,7 +345,20 @@ impl Linux {
         if down {
             self.buttons.insert(button.to_owned());
         }
-        if self.sway() {
+        let result = self.button_input(button, code, down).await;
+        if down && result.is_err() {
+            // The press never happened, so there is nothing to release later.
+            self.buttons.remove(button);
+        }
+        result?;
+        if !down {
+            self.buttons.remove(button);
+        }
+        Ok(())
+    }
+
+    async fn button_input(&mut self, button: &str, code: u32, down: bool) -> Result<()> {
+        if self.virtual_pointer() {
             self.devices()
                 .await?
                 .input(json!({"op":"button","code":code,"down":down}))
@@ -365,9 +382,6 @@ impl Linux {
             let action = if down { 0x40 } else { 0x80 };
             self.ydotool(&["click", &format!("{:#x}", action + code - 272)])
                 .await?;
-        }
-        if !down {
-            self.buttons.remove(button);
         }
         Ok(())
     }
@@ -928,7 +942,7 @@ impl Linux {
             "computer.drag" => self.drag(cmd, button).await?,
             "computer.scroll" => {
                 let (dx, dy) = keys::scroll(cmd);
-                if self.sway() {
+                if self.virtual_pointer() {
                     // A negative vertical service delta scrolls down, opposite to Wayland.
                     self.devices()
                         .await?
@@ -1008,6 +1022,8 @@ impl Linux {
         for button in self.buttons.clone() {
             if let Err(e) = self.button(&button, false).await {
                 eprintln!("[INPUT] Releasing {button}: {e:#}");
+                // Report a failed release once instead of on every later step.
+                self.buttons.remove(&button);
             }
         }
     }
@@ -1122,5 +1138,28 @@ mod tests {
         assert!(x11.buttons.is_empty());
         assert!(x11.pending_enigo_keys.is_empty());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn release_touches_only_held_buttons() -> Result<()> {
+        // No input backend exists here, so any release attempt would fail loudly.
+        let mut linux = Linux::new(Monitor::default_for(Compositor::None));
+        linux.execute("computer.release", &json!({})).await?;
+        assert!(linux.buttons.is_empty());
+        // A press that fails is never recorded as held.
+        assert!(linux.button("left", true).await.is_err());
+        assert!(linux.buttons.is_empty());
+        linux.execute("computer.release", &json!({})).await?;
+        // A held button whose release fails is reported once, then forgotten.
+        linux.buttons.insert("left".into());
+        linux.release_buttons().await;
+        assert!(linux.buttons.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn hyprland_uses_the_virtual_pointer() {
+        assert!(Linux::new(Monitor::default_for(Compositor::Hyprland)).virtual_pointer());
+        assert!(!Linux::new(Monitor::default_for(Compositor::X11)).virtual_pointer());
     }
 }
