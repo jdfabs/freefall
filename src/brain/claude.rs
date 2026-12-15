@@ -33,6 +33,14 @@ const TURN_TIMEOUT: Duration = Duration::from_secs(90);
 /// Restart the child after this many turns so image history cannot grow without bound.
 const MAX_TURNS_PER_CHILD: u32 = 40;
 const MAX_BAD_REPLIES: u32 = 3;
+/// Most commands one reply may contain.
+const MAX_COMMANDS: usize = 12;
+/// Most total waiting (seconds) one reply may request.
+const MAX_WAIT_SECS: f64 = 5.0;
+/// Widest screenshot sent to the model, in pixels.
+const MAX_SENT_WIDTH: u32 = 1280;
+/// Longest user request repeated in each step note, in characters.
+const MAX_NOTE_REQUEST: usize = 500;
 
 const COMMANDS: &[&str] = &[
     "computer.click",
@@ -117,6 +125,144 @@ fn axis(value: Option<&Value>, extent: u32, name: &str) -> Result<()> {
     Ok(())
 }
 
+fn is_power_key(key: &str) -> bool {
+    let key = key.trim().to_lowercase();
+    [
+        "power",
+        "sleep",
+        "suspend",
+        "hibernate",
+        "wakeup",
+        "standby",
+    ]
+    .iter()
+    .any(|p| key.contains(p))
+}
+
+/// Session-exit, logout, console-switch and power key combinations.
+fn dangerous_hotkey(keys: &[String]) -> bool {
+    let has = |names: &[&str]| keys.iter().any(|k| names.contains(&k.as_str()));
+    let ctrl = has(&["ctrl", "control", "ctl"]);
+    let alt = has(&["alt", "option"]);
+    let sup = has(&["super", "cmd", "meta", "win", "windows"]);
+    let shift = has(&["shift"]);
+    keys.iter().any(|k| is_power_key(k))
+        || (ctrl && alt && has(&["delete", "del", "backspace"]))
+        || (sup && shift && has(&["e", "q"]))
+        || (sup && has(&["delete"]))
+        || (ctrl
+            && alt
+            && keys
+                .iter()
+                .any(|k| k.starts_with('f') && k[1..].parse::<u8>().is_ok()))
+}
+
+/// Seconds a wait or sleep command asks for, clamped like `Backend::execute`.
+fn wait_secs(cmd: &Value) -> f64 {
+    let kind = cmd["type"].as_str().unwrap_or_default();
+    let secs = cmd["duration"]
+        .as_f64()
+        .or_else(|| cmd["seconds"].as_f64())
+        .unwrap_or_else(|| {
+            cmd["ms"].as_f64().unwrap_or(if kind == "computer.sleep" {
+                100.0
+            } else {
+                250.0
+            }) / 1000.0
+        });
+    secs.clamp(0.0, 2.0)
+}
+
+/// Enforces the per-reply command and total wait caps.
+pub fn check_reply_limits(commands: &[Value]) -> Result<()> {
+    ensure!(
+        commands.len() <= MAX_COMMANDS,
+        "too many commands ({}); send at most {MAX_COMMANDS} per reply",
+        commands.len()
+    );
+    let wait: f64 = commands
+        .iter()
+        .filter(|c| matches!(c["type"].as_str(), Some("computer.wait" | "computer.sleep")))
+        .map(wait_secs)
+        .sum();
+    ensure!(
+        wait <= MAX_WAIT_SECS,
+        "total wait {wait:.1}s exceeds {MAX_WAIT_SECS}s per reply"
+    );
+    Ok(())
+}
+
+/// Size of the screenshot sent to the model: at most `MAX_SENT_WIDTH` wide, same aspect.
+pub fn sent_screen(screen: Screen) -> Screen {
+    if screen.width <= MAX_SENT_WIDTH {
+        return screen;
+    }
+    let height = (u64::from(screen.height) * u64::from(MAX_SENT_WIDTH) / u64::from(screen.width))
+        .max(1) as u32;
+    Screen {
+        width: MAX_SENT_WIDTH,
+        height,
+        ..screen
+    }
+}
+
+fn scale_axis(value: &mut Value, from: u32, to: u32) {
+    let factor = f64::from(to) / f64::from(from);
+    let scaled = |n: f64| (n * factor).round().clamp(0.0, f64::from(to) - 1.0);
+    if let Some(n) = value.as_f64() {
+        *value = json!(scaled(n));
+    } else if let Some(n) = value["absolute"].as_f64() {
+        value["absolute"] = json!(scaled(n));
+    }
+}
+
+/// Maps a validated command from the sent screenshot space to the real screen space.
+pub fn scale_command(cmd: &mut Value, sent: Screen, screen: Screen) {
+    if sent.width == screen.width && sent.height == screen.height {
+        return;
+    }
+    match cmd["type"].as_str().unwrap_or_default() {
+        "computer.click" | "computer.move" => {
+            if let Some(v) = cmd.get_mut("x") {
+                scale_axis(v, sent.width, screen.width);
+            }
+            if let Some(v) = cmd.get_mut("y") {
+                scale_axis(v, sent.height, screen.height);
+            }
+        }
+        "computer.drag" => {
+            for end in ["from", "to"] {
+                if let Some(p) = cmd.get_mut(end) {
+                    if let Some(v) = p.get_mut("x") {
+                        scale_axis(v, sent.width, screen.width);
+                    }
+                    if let Some(v) = p.get_mut("y") {
+                        scale_axis(v, sent.height, screen.height);
+                    }
+                }
+            }
+        }
+        "computer.ink" => {
+            if let Some(points) = cmd["points"].as_array_mut() {
+                for p in points {
+                    let parsed = p
+                        .as_str()
+                        .and_then(|s| s.split_once(','))
+                        .and_then(|(x, y)| {
+                            Some((x.trim().parse::<f64>().ok()?, y.trim().parse::<f64>().ok()?))
+                        });
+                    if let Some((x, y)) = parsed {
+                        let x = x * f64::from(screen.width) / f64::from(sent.width);
+                        let y = y * f64::from(screen.height) / f64::from(sent.height);
+                        *p = Value::String(format!("{x:.0},{y:.0}"));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Checks one command against the vocabulary and screenshot bounds and returns a
 /// normalised copy (ink points as `"x,y"` strings).
 pub fn validate_command(cmd: &Value, screen: Screen) -> Result<Value> {
@@ -151,17 +297,35 @@ pub fn validate_command(cmd: &Value, screen: Screen) -> Result<Value> {
         ),
         "computer.text" => {
             let text = cmd["text"].as_str().context("text must be a string")?;
+            // `Backend::execute` treats `@ff ` text as a local configured action.
+            ensure!(
+                !text.trim_start().starts_with("@ff"),
+                "text starting with @ff is reserved and not allowed"
+            );
             ensure!(text.chars().count() <= 2000, "text is too long");
         }
-        "computer.press" => ensure!(
-            cmd["key"].is_string() || cmd["character"].is_string(),
-            "press needs \"key\""
-        ),
+        "computer.press" => {
+            ensure!(
+                cmd["key"].is_string() || cmd["character"].is_string(),
+                "press needs \"key\""
+            );
+            if let Some(key) = cmd["key"].as_str() {
+                ensure!(!is_power_key(key), "key {key} is not allowed");
+            }
+        }
         "computer.hold" => ensure!(cmd["key"].is_string(), "hold needs \"key\""),
-        "computer.hotkey" => ensure!(
-            cmd["keys"].as_array().is_some_and(|k| !k.is_empty()),
-            "hotkey needs a keys array"
-        ),
+        "computer.hotkey" => {
+            let keys = cmd["keys"]
+                .as_array()
+                .filter(|k| !k.is_empty())
+                .context("hotkey needs a keys array")?;
+            let names: Vec<String> = keys
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|k| k.trim().to_lowercase())
+                .collect();
+            ensure!(!dangerous_hotkey(&names), "that hotkey is not allowed");
+        }
         "computer.ink" => {
             let tool = cmd["tool"].as_str().unwrap_or("pen").to_owned();
             ensure!(
@@ -304,13 +468,6 @@ struct Brain<'a> {
 
 impl Brain<'_> {
     async fn ask(&mut self, content: Vec<Value>) -> Result<String> {
-        if self
-            .claude
-            .as_ref()
-            .is_some_and(|c| c.turns >= MAX_TURNS_PER_CHILD)
-        {
-            self.claude = None;
-        }
         if self.claude.is_none() {
             self.claude = Some(Claude::spawn(&self.opts.claude_model)?);
         }
@@ -319,6 +476,17 @@ impl Brain<'_> {
             self.claude = None;
         }
         result
+    }
+
+    /// Restarts the child between requests (never mid-request) so history stays bounded.
+    fn begin_request(&mut self) {
+        if self
+            .claude
+            .as_ref()
+            .is_some_and(|c| c.turns >= MAX_TURNS_PER_CHILD)
+        {
+            self.claude = None;
+        }
     }
 
     async fn status(&self, backend: &Backend, text: &str, tone: Tone) {
@@ -332,13 +500,22 @@ impl Brain<'_> {
     }
 
     async fn request(&mut self, backend: &mut Backend, request: &str) -> Result<()> {
+        self.begin_request();
         let screen = backend.screen;
-        let size = format!("{}x{}", screen.width, screen.height);
-        let mut note = format!("User request: {request}");
+        let sent = sent_screen(screen);
+        let size = format!("{}x{}", sent.width, sent.height);
+        let shown: String = request.chars().take(MAX_NOTE_REQUEST).collect();
+        let ellipsis = if shown.len() < request.len() {
+            "…"
+        } else {
+            ""
+        };
+        let goal = format!("User request: {shown}{ellipsis}");
+        let mut note = goal.clone();
         let mut bad = 0;
         for step in 1..=self.opts.claude_max_steps {
             let t0 = Instant::now();
-            let frame = fit_frame(backend.capture.jpeg().await?, screen)?;
+            let frame = fit_frame(backend.capture.jpeg().await?, sent)?;
             let capture_ms = t0.elapsed().as_millis();
             let media = if frame.starts_with(&[0x89, b'P']) {
                 "image/png"
@@ -377,9 +554,19 @@ impl Brain<'_> {
                 println!("[CLAUDE] {}", reply.say);
             }
             let mut problems = Vec::new();
+            let limits = check_reply_limits(&reply.commands);
+            if let Err(e) = &limits {
+                problems.push(format!("{e:#}; no commands were run"));
+            }
             for (i, cmd) in reply.commands.iter().enumerate() {
-                let outcome = match validate_command(cmd, screen) {
-                    Ok(cmd) => backend.execute(&cmd).await,
+                if limits.is_err() {
+                    break;
+                }
+                let outcome = match validate_command(cmd, sent) {
+                    Ok(mut cmd) => {
+                        scale_command(&mut cmd, sent, screen);
+                        backend.execute(&cmd).await
+                    }
                     Err(e) => Err(e),
                 };
                 if let Err(e) = outcome {
@@ -390,9 +577,9 @@ impl Brain<'_> {
                     break;
                 }
             }
-            if !backend.modifiers().is_empty() {
-                let _ = backend.execute(&json!({"type":"computer.release"})).await;
-            }
+            // Holds never outlive a step: drags are issued as one `computer.drag`, so a
+            // held key or button at this point is always left over and is released.
+            release_all(backend).await;
             let exec_ms = t2.elapsed().as_millis();
             self.trace.record(
                 "claude.step",
@@ -407,9 +594,14 @@ impl Brain<'_> {
                 return Ok(());
             }
             note = if problems.is_empty() {
-                "Commands ran. Continue, or set done true if the request is complete.".into()
+                format!(
+                    "{goal}. Commands ran. Continue, or set done true if the request is complete."
+                )
             } else {
-                format!("Problems: {}. Fix and continue.", problems.join("; "))
+                format!(
+                    "{goal}. Problems: {}. Fix and continue.",
+                    problems.join("; ")
+                )
             };
             if !reply.commands.is_empty() {
                 sleep(Duration::from_millis(250)).await;
@@ -419,6 +611,11 @@ impl Brain<'_> {
             .await;
         Ok(())
     }
+}
+
+/// Releases every held mouse button and modifier.
+async fn release_all(backend: &mut Backend) {
+    let _ = backend.execute(&json!({"type":"computer.release"})).await;
 }
 
 async fn serve(
@@ -456,8 +653,13 @@ async fn serve(
             _ => {}
         }
         let outcome = tokio::select! {
-            _ = cancel.cancelled() => return Ok(()),
-            outcome = brain.request(backend, request.trim()) => outcome,
+            () = cancel.cancelled() => None,
+            outcome = brain.request(backend, request.trim()) => Some(outcome),
+        };
+        // Always clear held buttons and modifiers, including after errors and cancel.
+        release_all(backend).await;
+        let Some(outcome) = outcome else {
+            return Ok(());
         };
         if let Err(e) = outcome {
             eprintln!("[CLAUDE] {e:#}");
@@ -544,7 +746,12 @@ pub async fn run_controlled(
     let forward = {
         let cancel = cancel.clone();
         async move {
-            while let Some(command) = control.recv().await {
+            loop {
+                let command = tokio::select! {
+                    () = cancel.cancelled() => break,
+                    command = control.recv() => command,
+                };
+                let Some(command) = command else { break };
                 let sent = match command {
                     ControlCommand::SubmitText(text) => tx.send(text).await.is_ok(),
                     ControlCommand::ClearOverlay => tx.send("/clear".into()).await.is_ok(),
@@ -559,10 +766,13 @@ pub async fn run_controlled(
         }
     };
     let _ = observer.send(SessionEvent::State(ConnectionState::Connected));
-    let (result, ()) = tokio::join!(
-        serve(opts, &mut backend, rx, &trace, Some(&observer), &cancel),
-        forward
-    );
+    let serving = async {
+        let result = serve(opts, &mut backend, rx, &trace, Some(&observer), &cancel).await;
+        // Ends the forwarder too, so `/quit` or a closed channel shuts down cleanly.
+        cancel.cancel();
+        result
+    };
+    let (result, ()) = tokio::join!(serving, forward);
     backend.reset().await;
     let _ = observer.send(SessionEvent::State(ConnectionState::Disconnected));
     result
@@ -635,6 +845,71 @@ mod tests {
         assert!(!ok(json!({"x":1})));
         assert!(!ok(json!({"type":"computer.text","text":5})));
         assert!(!ok(json!({"type":"computer.hotkey","keys":[]})));
+    }
+
+    #[test]
+    fn rejects_reserved_text_and_dangerous_keys() {
+        for text in ["@ff run", "  @ff x", "\t@ff"] {
+            let cmd = json!({"type":"computer.text","text":text});
+            assert!(validate_command(&cmd, SCREEN).is_err(), "{text}");
+        }
+        assert!(validate_command(&json!({"type":"computer.text","text":"hi @ff"}), SCREEN).is_ok());
+        for keys in [
+            json!(["ctrl", "alt", "Delete"]),
+            json!(["ctrl", "alt", "backspace"]),
+            json!(["super", "shift", "e"]),
+            json!(["cmd", "shift", "Q"]),
+            json!(["power"]),
+            json!(["ctrl", "alt", "f2"]),
+        ] {
+            let cmd = json!({"type":"computer.hotkey","keys":keys});
+            assert!(validate_command(&cmd, SCREEN).is_err(), "{keys}");
+        }
+        for key in ["Power", "XF86Sleep", "suspend"] {
+            let cmd = json!({"type":"computer.press","key":key});
+            assert!(validate_command(&cmd, SCREEN).is_err(), "{key}");
+        }
+        let ok = json!({"type":"computer.hotkey","keys":["ctrl","l"]});
+        assert!(validate_command(&ok, SCREEN).is_ok());
+        assert!(validate_command(&json!({"type":"computer.press","key":"enter"}), SCREEN).is_ok());
+    }
+
+    #[test]
+    fn caps_commands_and_total_wait_per_reply() {
+        let click = json!({"type":"computer.click","x":1,"y":1});
+        assert!(check_reply_limits(&vec![click.clone(); 12]).is_ok());
+        assert!(check_reply_limits(&vec![click; 13]).is_err());
+        let wait = json!({"type":"computer.wait","seconds":2});
+        assert!(check_reply_limits(&[wait.clone(), wait.clone()]).is_ok());
+        assert!(check_reply_limits(&[wait.clone(), wait.clone(), wait]).is_err());
+        // A single huge wait counts as the 2 s the backend actually sleeps.
+        let long = json!({"type":"computer.sleep","ms":60000});
+        assert!(check_reply_limits(&[long]).is_ok());
+    }
+
+    #[test]
+    fn large_screens_are_downscaled_and_commands_scaled_back() {
+        let real = Screen {
+            width: 2560,
+            height: 1440,
+            ink: true,
+        };
+        let sent = sent_screen(real);
+        assert_eq!((sent.width, sent.height), (1280, 720));
+        assert_eq!(sent_screen(SCREEN).width, 1280);
+        let mut click = json!({"type":"computer.click","x":640,"y":360});
+        scale_command(&mut click, sent, real);
+        assert_eq!(
+            (click["x"].as_f64(), click["y"].as_f64()),
+            (Some(1280.0), Some(720.0))
+        );
+        let mut drag = json!({"type":"computer.drag","from":{"x":0,"y":0},"to":{"x":{"absolute":1279},"y":719}});
+        scale_command(&mut drag, sent, real);
+        assert_eq!(drag["to"]["x"]["absolute"].as_f64(), Some(2558.0));
+        assert_eq!(drag["to"]["y"].as_f64(), Some(1438.0));
+        let mut ink = json!({"type":"computer.ink","points":["100,50","200,100"]});
+        scale_command(&mut ink, sent, real);
+        assert_eq!(ink["points"], json!(["200,100", "400,200"]));
     }
 
     #[test]
