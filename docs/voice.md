@@ -53,11 +53,40 @@ speech.
 
 ## Barge-in
 
-While a reply is spoken the microphone stays open. When the VAD confirms the start of
-speech, playback stops at once. The finished utterance then becomes the next request and
-replaces any request still running. The speaker's own voice must not trigger this:
+With `--brain claude --mic --voice-out` the microphone stays open while a reply is spoken.
+When the VAD confirms the start of speech (about 100 ms), playback stops at once. The finished
+utterance becomes the next request; if Claude is still working on the previous one, that
+request is cancelled (the Claude child is restarted, so the abandoned exchange is dropped).
+A lone "stop" or "cancel" cancels the running request without starting a new one and is
+ignored when idle. Utterances closer than 350 ms are merged.
+
+The speaker's own voice must not trigger this:
 
 - With a headset there is no echo; this is the intended setup.
-- On speakers, load PipeWire's echo canceller
-  (`pactl load-module module-echo-cancel aec_method=webrtc`) and select its source and sink,
-  or raise `--barge-in-ms` so brief leakage does not interrupt.
+- On speakers, either load PipeWire's echo canceller
+  (`pactl load-module module-echo-cancel aec_method=webrtc`, then select its source and sink),
+  or pass `--no-barge-in` to mute the microphone while replies are spoken.
+
+## Running
+
+```sh
+scripts/voice/setup.sh                       # once
+python scripts/voice/server.py &             # from the voice venv, keep it running
+mkdir -p ~/.local/share/freefall/models      # silero_vad.onnx goes here (see setup.sh)
+freefall --brain claude --mic --voice-out --stt-command scripts/voice/stt-client.py \
+  --stt-silence-ms 600
+```
+
+## Measured latency
+
+On an RTX 5060 Ti with the voice server warm (the machine was under heavy unrelated load):
+
+| Step | Time |
+| --- | --- |
+| End of speech to text (`stt-client.py`, 6 s utterance, English and Portuguese) | 320-340 ms, plus the silence timeout |
+| Text to first Claude `say` | about 1 s per step (Haiku) |
+| `say` to first audio (Kokoro on CUDA) | 95-105 ms server side, then about 60 ms player buffer |
+| Speech start to playback stopped | about 100 ms of VAD confirmation plus the player kill |
+
+Silero adds about one 32 ms window of delay and costs about 1 ms per window in release builds;
+debug builds are far slower, so use `--release` for live use.

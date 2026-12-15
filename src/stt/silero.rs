@@ -431,4 +431,44 @@ mod tests {
             .collect();
         assert!(vad.probability(&noise) < 0.5);
     }
+
+    /// Manual check against a real recording: `FREEFALL_TEST_WAV=speech.wav cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn real_speech_file_is_segmented() {
+        let Ok(path) = std::env::var("FREEFALL_TEST_WAV") else {
+            return;
+        };
+        let model = default_model_path().expect("models directory");
+        let vad = SileroVad::load(&model).unwrap();
+        let mut seg = SileroSegmenter::new(
+            vad,
+            SileroConfig::from_vad(&VadConfig {
+                silence_ms: 500,
+                max_utterance_ms: 30_000,
+            }),
+        );
+        let mut reader = hound::WavReader::open(path).unwrap();
+        let mut samples: Vec<f32> = reader
+            .samples::<i16>()
+            .map(|s| f32::from(s.unwrap()) / 32768.0)
+            .collect();
+        samples.extend(std::iter::repeat_n(0.0, 16_000));
+        let mut starts = 0;
+        let mut utterances = 0;
+        let began = std::time::Instant::now();
+        for chunk in samples.chunks(320) {
+            for event in seg.push_events(chunk) {
+                match event {
+                    VadEvent::SpeechStart => starts += 1,
+                    VadEvent::Utterance(_) => utterances += 1,
+                }
+            }
+        }
+        eprintln!(
+            "starts {starts}, utterances {utterances}, took {:?}",
+            began.elapsed()
+        );
+        assert!(starts >= 1 && utterances >= 1);
+    }
 }
