@@ -60,7 +60,7 @@ def assistant_text(row):
 def episode_key(row):
     """Group key so frames of one episode never straddle train/held-out."""
     meta = row.get("meta") or {}
-    for k in ("episode", "episode_id", "session", "session_id"):
+    for k in ("session_id", "episode", "episode_id", "session"):
         if meta.get(k):
             return str(meta[k])
     return json.dumps(row["messages"][:-1], sort_keys=True)[:4000]
@@ -126,17 +126,23 @@ def pad_batch(seqs, pad_id, ignore=IGNORE):
 
 
 def parse_decision(text):
-    """Parse a model reply to the freefall decision JSON; None if invalid."""
+    """Parse a model reply into {"commands": [...]} ; accepts a bare command array
+    (dataset format) or the bench object {"say","commands","done"}. None if invalid."""
     text = text.strip()
-    s = text.find("{")
-    if s < 0:
-        return None
-    try:
-        o, _ = json.JSONDecoder().raw_decode(text[s:])
-    except Exception:
-        return None
-    if isinstance(o, dict) and isinstance(o.get("commands"), list):
-        return o
+    if "```" in text and text.count("```") >= 2:
+        text = text.replace("```json", "```").split("```")[1].strip()
+    for opener in ("{", "["):
+        s = text.find(opener)
+        if s < 0:
+            continue
+        try:
+            o, _ = json.JSONDecoder().raw_decode(text[s:])
+        except Exception:
+            continue
+        if isinstance(o, list):
+            return {"commands": o}
+        if isinstance(o, dict) and isinstance(o.get("commands"), list):
+            return o
     return None
 
 
@@ -173,3 +179,39 @@ def score_pair(pred_text, gold_text, tol=0.03):
 def summarise(scores):
     n = max(len(scores), 1)
     return {k: sum(s[k] for s in scores) / n for k in ("valid", "type_match", "click_ok")} | {"n": len(scores)}
+
+
+CHOOSER_SYSTEM = "Pick the screen element that best fits the request. Reply with the id of one candidate, or none."
+
+
+def chooser_to_messages(row):
+    """chooser_sft row -> same {"messages","meta"} shape as vlm_sft."""
+    cands = "\n".join(
+        f'{c["id"]}: {c.get("role", "")} "{c.get("label", "")}" bbox={c.get("bbox")}' for c in row["candidates"]
+    )
+    text = f"Request: {row['request']}\nCandidates:\n{cands}"
+    return {
+        "messages": [
+            {"role": "system", "content": row.get("system") or CHOOSER_SYSTEM},
+            {"role": "user", "content": [{"type": "image", "image": row["image"]}, {"type": "text", "text": text}]},
+            {"role": "assistant", "content": str(row["chosen"])},
+        ],
+        "meta": row.get("meta", {}),
+    }
+
+
+def load_dataset_dir(ds, kind="vlm_sft"):
+    """Return (train, heldout) from a dataset dir. Uses the builder's per-session
+    <kind>.train/.val/.test files when present, else splits <kind>.jsonl here.
+    Heldout = test if non-empty else val."""
+    ds = Path(ds)
+    conv = chooser_to_messages if kind.startswith("chooser") else (lambda r: r)
+
+    def ld(name):
+        p = ds / name
+        return [conv(r) for r in load_jsonl(p)] if p.exists() else []
+
+    train, val, test = ld(f"{kind}.train.jsonl"), ld(f"{kind}.val.jsonl"), ld(f"{kind}.test.jsonl")
+    if not train:
+        return split_rows(ld(f"{kind}.jsonl"), 0.1)
+    return train, (test or val)

@@ -65,3 +65,25 @@ def test_scoring():
     assert ftlib.score_pair("nonsense", gold)["valid"] is False
     s = ftlib.summarise([ftlib.score_pair(gold, gold), ftlib.score_pair("x", gold)])
     assert s["valid"] == 0.5 and s["n"] == 2
+
+
+def test_parse_array_and_fenced():
+    assert ftlib.parse_decision('[{"type":"computer.click","x":1,"y":2}]')["commands"][0]["x"] == 1
+    assert ftlib.parse_decision('```json\n[{"type":"computer.click","x":1,"y":2}]\n```')
+    assert ftlib.parse_decision("no json") is None
+
+
+def test_chooser_conversion_and_dir_loading(tmp_path):
+    ch = {"system": "S", "image": "images/a.jpg", "request": "click save",
+          "candidates": [{"id": "c0", "label": "OK", "role": "button", "bbox": [1, 2, 3, 4]}],
+          "chosen": "c0", "meta": {"session_id": "s1"}}
+    m = ftlib.chooser_to_messages(ch)
+    assert m["messages"][-1]["content"] == "c0" and m["messages"][1]["content"][0]["image"] == "images/a.jpg"
+    assert not ftlib.validate_row(m)
+    (tmp_path / "chooser_sft.train.jsonl").write_text(json.dumps(ch) + "\n")
+    (tmp_path / "chooser_sft.val.jsonl").write_text(json.dumps(ch) + "\n")
+    tr, he = ftlib.load_dataset_dir(tmp_path, "chooser_sft")
+    assert len(tr) == 1 and len(he) == 1
+    (tmp_path / "vlm_sft.jsonl").write_text("\n".join(json.dumps(r) for r in SAMPLE))
+    tr, he = ftlib.load_dataset_dir(tmp_path, "vlm_sft")
+    assert len(tr) + len(he) == 12
