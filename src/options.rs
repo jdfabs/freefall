@@ -202,6 +202,15 @@ pub struct Options {
     /// Disable local audio chimes when wake-word triggers start, connect, or stop a session.
     #[arg(long)]
     pub no_wake_chimes: bool,
+    /// Listen on the microphone and print each transcribed utterance until Ctrl+C.
+    #[arg(long)]
+    pub stt_test: bool,
+    /// Speech-to-text command; the 16 kHz mono WAV path is appended as the last argument.
+    #[arg(long, value_name = "CMD", default_value = "voxtype -q transcribe")]
+    pub stt_command: String,
+    /// Silence in milliseconds that ends a dictated utterance.
+    #[arg(long, value_name = "MS", default_value_t = 800)]
+    pub stt_silence_ms: u32,
     #[arg(skip)]
     config_wake_word: WakeConfig,
     /// Capture target.
@@ -380,6 +389,14 @@ impl Options {
     }
 
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (200..=10_000).contains(&self.stt_silence_ms),
+            "Use an --stt-silence-ms between 200 and 10000"
+        );
+        ensure!(
+            self.stt_command.split_whitespace().next().is_some(),
+            "--stt-command must not be empty"
+        );
         ensure!(
             self.fps > 0.0
                 && self.fps <= 30.0
