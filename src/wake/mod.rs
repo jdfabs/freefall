@@ -1,5 +1,6 @@
 //! Local always-listening wake-word and stop-word controller for hands-free control.
 mod audio;
+pub(crate) use audio::MicStream;
 mod bpe;
 mod fbank;
 mod kws;

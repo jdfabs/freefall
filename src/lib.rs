@@ -3,6 +3,7 @@ mod actions;
 pub mod auth;
 pub mod backend;
 pub mod bar;
+pub mod brain;
 mod brand;
 pub mod browser;
 mod cursor;
@@ -18,6 +19,8 @@ mod readback;
 mod renderer;
 mod sandbox;
 pub mod session;
+pub mod stt;
+pub mod voice;
 pub mod wake;
 
 #[cfg(unix)]
