@@ -3,6 +3,7 @@ mod actions;
 pub mod auth;
 pub mod backend;
 pub mod bar;
+pub mod brain;
 mod brand;
 pub mod browser;
 mod cursor;

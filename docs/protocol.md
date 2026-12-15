@@ -94,3 +94,7 @@ freefall logs failure details locally. The service rejected unsupported result f
 With a desktop overlay and [configured actions](../examples/hyprland.json), the client lists the available `@ff` phrases and descriptions in `session.context`. The wire protocol stays the same. For example, Skydive can send `{"type":"computer.text","text":"@ff roll"}`. Freefall looks up the exact name locally and runs the configured argument vector directly. Unknown names and extra arguments fail without typing into the focused app. The usual frame freshness, ready-state and command ID checks apply.
 
 The acknowledgment carries the usual success or failure status. Freefall renders a short result in a replaceable overlay label. Skydive sees it in subsequent video frames. In a live test the model read a freshly generated six-digit ticket from the label and wrote the correct number with `text1`. No additional user message or tool extension was needed.
+
+## Claude brain
+
+`--brain claude` skips the Skydive service. A persistent `claude -p` child (stream-json in and out, no built-in tools, no MCP servers) receives one screenshot per step at the exact command coordinate size, and replies with `{"say","commands","done"}`. The commands are the Skydive-format objects above and run through the same backend. Invalid commands are reported back to the model instead of failing the session. `--claude-model` (default `haiku`) and `--claude-max-steps` (default 25) tune it. Per-step capture, model and execute timings go to `--trace` as `claude.step`.
