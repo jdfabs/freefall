@@ -67,6 +67,8 @@ def build_example(processor, row, base, cfg):
     for k in ("pixel_values", "image_grid_thw"):
         if k in enc:
             ex[k] = enc[k]
+    if "mm_token_type_ids" in enc:  # per-token modality ids (0 text, 1 image); answer tokens are text
+        ex["mm_token_type_ids"] = enc["mm_token_type_ids"][0].tolist() + [0] * ans_ids.shape[1]
     return ex
 
 
@@ -78,6 +80,9 @@ def collate(exs, pad_id, device):
     for k in ("pixel_values", "image_grid_thw"):
         if k in exs[0]:
             out[k] = torch.cat([e[k] for e in exs], 0).to(device)
+    if "mm_token_type_ids" in exs[0]:
+        n = out["input_ids"].shape[1]
+        out["mm_token_type_ids"] = torch.tensor([e["mm_token_type_ids"] + [0] * (n - len(e["mm_token_type_ids"])) for e in exs], device=device)
     return out
 
 
