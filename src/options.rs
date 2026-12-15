@@ -212,6 +212,24 @@ pub struct Options {
     /// Silence in milliseconds that ends a dictated utterance.
     #[arg(long, value_name = "MS", default_value_t = 800)]
     pub stt_silence_ms: u32,
+    /// Speak replies aloud through the local voice server (see scripts/voice).
+    #[arg(long)]
+    pub voice_out: bool,
+    /// Base URL of the local voice server used for speech output.
+    #[arg(long, value_name = "URL", default_value = "http://127.0.0.1:8765")]
+    pub voice_url: String,
+    /// Voice name for speech output (default: chosen per language by the server).
+    #[arg(long, value_name = "NAME")]
+    pub voice_name: Option<String>,
+    /// Language for speech output: en-us or pt-br (default: guessed from each reply).
+    #[arg(long, value_name = "LANG")]
+    pub voice_lang: Option<String>,
+    /// Speaking speed multiplier.
+    #[arg(long, value_name = "X", default_value_t = 1.0)]
+    pub voice_speed: f32,
+    /// Print voice latency measurements to stderr.
+    #[arg(long)]
+    pub voice_debug: bool,
     #[arg(skip)]
     config_wake_word: WakeConfig,
     /// Capture target.
