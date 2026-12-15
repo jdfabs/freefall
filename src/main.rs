@@ -21,11 +21,17 @@ async fn run_async(opts: Options) -> Result<()> {
     if opts.demo {
         return freefall::demo::run(&opts).await;
     }
+    if opts.stt_test {
+        return freefall::stt::run_test(&opts).await;
+    }
     if opts.wake_word_enabled() {
         return freefall::wake::run_headless(opts).await;
     }
     let trace = Trace::open(opts.trace.as_deref())?;
     let backend = Backend::open(&opts).await?;
+    if opts.brain == freefall::options::Brain::Claude {
+        return freefall::brain::claude::run_cli(&opts, backend, trace).await;
+    }
     match opts.transport() {
         Transport::Rust => freefall::native::run(&opts, backend, trace).await,
         Transport::Chrome => freefall::browser::run(opts, backend, trace).await,

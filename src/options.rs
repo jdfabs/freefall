@@ -107,6 +107,13 @@ struct SessionConfig {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
+pub enum Brain {
+    Skydive,
+    Claude,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
 pub enum Mode {
     Sandbox,
     Linux,
@@ -202,8 +209,27 @@ pub struct Options {
     /// Disable local audio chimes when wake-word triggers start, connect, or stop a session.
     #[arg(long)]
     pub no_wake_chimes: bool,
+    /// Listen on the microphone and print each transcribed utterance until Ctrl+C.
+    #[arg(long)]
+    pub stt_test: bool,
+    /// Speech-to-text command; the 16 kHz mono WAV path is appended as the last argument.
+    /// Parsed with shell-like quoting, e.g. `--stt-command "whisper-cli -m '/my models/m.bin' -f"`.
+    #[arg(long, value_name = "CMD", default_value = "voxtype -q transcribe")]
+    pub stt_command: String,
+    /// Silence in milliseconds that ends a dictated utterance.
+    #[arg(long, value_name = "MS", default_value_t = 1200)]
+    pub stt_silence_ms: u32,
     #[arg(skip)]
     config_wake_word: WakeConfig,
+    /// Which model drives the desktop: the Skydive service or Claude through the `claude` CLI.
+    #[arg(long, value_enum, default_value = "skydive")]
+    pub brain: Brain,
+    /// Claude model alias or name for --brain claude.
+    #[arg(long, default_value = "haiku", value_name = "MODEL")]
+    pub claude_model: String,
+    /// Maximum Claude observe/act steps per request.
+    #[arg(long, default_value_t = 25, value_name = "N")]
+    pub claude_max_steps: u32,
     /// Capture target.
     #[arg(long, value_enum, default_value = "sandbox")]
     pub mode: Mode,
@@ -380,6 +406,25 @@ impl Options {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.brain == Brain::Claude {
+            ensure!(
+                !self.ui && self.audio_input.is_none() && !self.wake_word_enabled() && !self.demo,
+                "--brain claude cannot be combined with --ui, --audio-input, --wake-word or --demo"
+            );
+            ensure!(
+                self.transport() == Transport::Rust,
+                "--brain claude requires --transport rust"
+            );
+            ensure!(self.claude_max_steps >= 1, "Use at least one Claude step");
+        }
+        ensure!(
+            (200..=10_000).contains(&self.stt_silence_ms),
+            "Use an --stt-silence-ms between 200 and 10000"
+        );
+        ensure!(
+            crate::stt::parse_command(&self.stt_command).is_ok(),
+            "--stt-command must not be empty and must have balanced quotes"
+        );
         ensure!(
             self.fps > 0.0
                 && self.fps <= 30.0
@@ -486,6 +531,10 @@ impl Options {
 
     pub fn limit(&self) -> Option<Duration> {
         self.timeout.map(Duration::from_secs_f64).or_else(|| {
+            if self.brain == Brain::Claude {
+                return (!self.bar && !self.interactive && !self.mic)
+                    .then_some(Duration::from_secs(120));
+            }
             (!self.ui && !self.bar && !self.wake_word_enabled()).then_some(Duration::from_secs(35))
         })
     }

@@ -163,6 +163,15 @@ impl MicStream {
         windows_audio::open_mic()
     }
 
+    /// A stream fed from a channel instead of a microphone, for offline tests.
+    #[cfg(all(test, not(windows)))]
+    pub fn from_receiver(rx: mpsc::Receiver<Vec<f32>>) -> Self {
+        Self {
+            rx,
+            _task: tokio::spawn(async {}),
+        }
+    }
+
     pub async fn next_chunk(&mut self) -> Option<Vec<f32>> {
         self.rx.recv().await
     }
