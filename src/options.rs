@@ -107,6 +107,34 @@ struct SessionConfig {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
+pub enum Brain {
+    Skydive,
+    Claude,
+    Local,
+    Jev,
+}
+
+/// Brain that takes over when the System-1 decider is not sure (`--brain jev`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Escalation {
+    #[default]
+    Claude,
+    Local,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum LocalCoords {
+    /// The model answers in screenshot pixels.
+    Pixels,
+    /// The model answers in 0-1000 normalised coordinates.
+    #[default]
+    Norm1000,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
 pub enum Mode {
     Sandbox,
     Linux,
@@ -204,6 +232,45 @@ pub struct Options {
     pub no_wake_chimes: bool,
     #[arg(skip)]
     config_wake_word: WakeConfig,
+    /// Which model drives the desktop: the Skydive service, Claude through the `claude` CLI, or a local OpenAI-compatible server.
+    #[arg(long, value_enum, default_value = "skydive")]
+    pub brain: Brain,
+    /// Claude model alias or name for --brain claude.
+    #[arg(long, default_value = "haiku", value_name = "MODEL")]
+    pub claude_model: String,
+    /// Maximum observe/act steps per request for --brain claude and --brain local.
+    #[arg(long, default_value_t = 25, value_name = "N")]
+    pub claude_max_steps: u32,
+    /// Base URL of the OpenAI-compatible server for --brain local.
+    #[arg(long, default_value = "http://127.0.0.1:8091/v1", value_name = "URL")]
+    pub local_url: String,
+    /// Model name sent to the local server.
+    #[arg(long, default_value = "local", value_name = "MODEL")]
+    pub local_model: String,
+    /// Coordinate system the local model answers in.
+    #[arg(long, value_enum, default_value = "norm1000")]
+    pub local_coords: LocalCoords,
+    /// Base URL of the OpenAI-compatible decider server for --brain jev.
+    #[arg(long, default_value = "http://127.0.0.1:8092/v1", value_name = "URL")]
+    pub jev_url: String,
+    /// Model name sent to the decider server.
+    #[arg(long, default_value = "jev", value_name = "MODEL")]
+    pub jev_model: String,
+    /// Decider confidence (0-1) below which --brain jev escalates.
+    #[arg(long, default_value_t = 0.6, value_name = "P")]
+    pub jev_threshold: f64,
+    /// Brain that handles escalated steps for --brain jev.
+    #[arg(long, value_enum, default_value = "claude")]
+    pub jev_escalate: Escalation,
+    /// Maximum tokens per local reply.
+    #[arg(long, default_value_t = 400, value_name = "N")]
+    pub local_max_tokens: u32,
+    /// Sampling temperature for the local model.
+    #[arg(long, default_value_t = 0.0, value_name = "T")]
+    pub local_temperature: f64,
+    /// Do not constrain local replies with a JSON schema (response_format json_schema).
+    #[arg(long)]
+    pub no_local_json_schema: bool,
     /// Capture target.
     #[arg(long, value_enum, default_value = "sandbox")]
     pub mode: Mode,
@@ -379,7 +446,43 @@ impl Options {
         Ok(())
     }
 
+    /// True when `--brain jev` hands uncertain steps to the local model.
+    pub fn escalates_to_local(&self) -> bool {
+        self.brain == Brain::Jev && self.jev_escalate == Escalation::Local
+    }
+
+    /// True when decisions come from the local OpenAI-compatible model (directly or by escalation).
+    pub fn uses_local_model(&self) -> bool {
+        self.brain == Brain::Local || self.escalates_to_local()
+    }
+
     pub fn validate(&self) -> Result<()> {
+        if self.brain != Brain::Skydive {
+            let name = match self.brain {
+                Brain::Local => "--brain local",
+                Brain::Jev => "--brain jev",
+                _ => "--brain claude",
+            };
+            ensure!(
+                !self.ui
+                    && !self.mic
+                    && self.audio_input.is_none()
+                    && !self.wake_word_enabled()
+                    && !self.demo,
+                "{name} cannot be combined with --ui, --mic, --audio-input, --wake-word or --demo"
+            );
+            ensure!(
+                self.transport() == Transport::Rust,
+                "{name} requires --transport rust"
+            );
+            ensure!(self.claude_max_steps >= 1, "Use at least one step");
+            if self.brain == Brain::Local || self.escalates_to_local() {
+                crate::brain::local::validate_options(self)?;
+            }
+            if self.brain == Brain::Jev {
+                crate::brain::jev::validate_options(self)?;
+            }
+        }
         ensure!(
             self.fps > 0.0
                 && self.fps <= 30.0
@@ -486,6 +589,9 @@ impl Options {
 
     pub fn limit(&self) -> Option<Duration> {
         self.timeout.map(Duration::from_secs_f64).or_else(|| {
+            if self.brain != Brain::Skydive {
+                return (!self.bar && !self.interactive).then_some(Duration::from_secs(120));
+            }
             (!self.ui && !self.bar && !self.wake_word_enabled()).then_some(Duration::from_secs(35))
         })
     }
@@ -646,6 +752,60 @@ pub fn ydotool_socket() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn jev_brain_options_are_validated() -> anyhow::Result<()> {
+        let ok = Options::try_parse_from(["freefall", "--brain", "jev"])?;
+        assert_eq!(ok.jev_url, "http://127.0.0.1:8092/v1");
+        assert_eq!(ok.jev_escalate, Escalation::Claude);
+        assert!((ok.jev_threshold - 0.6).abs() < 1e-9);
+        assert!(ok.validate().is_ok());
+        assert!(!ok.uses_local_model());
+        let local =
+            Options::try_parse_from(["freefall", "--brain", "jev", "--jev-escalate", "local"])?;
+        assert!(local.uses_local_model() && local.validate().is_ok());
+        for bad in [
+            vec!["--jev-threshold", "1.5"],
+            vec!["--jev-url", " "],
+            vec!["--ui"],
+        ] {
+            let mut args = vec!["freefall", "--brain", "jev"];
+            args.extend(bad);
+            assert!(Options::try_parse_from(args)?.validate().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn local_brain_options_are_validated() -> anyhow::Result<()> {
+        let ok = Options::try_parse_from([
+            "freefall",
+            "--brain",
+            "local",
+            "--local-coords",
+            "norm1000",
+        ])?;
+        assert_eq!(ok.local_url, "http://127.0.0.1:8091/v1");
+        assert_eq!(ok.local_max_tokens, 400);
+        assert!(ok.validate().is_ok());
+        let default = Options::try_parse_from(["freefall", "--brain", "local"])?;
+        assert_eq!(default.local_coords, LocalCoords::Norm1000);
+        for bad in [
+            vec!["--ui"],
+            vec!["--mic"],
+            vec!["--demo"],
+            vec!["--transport", "chrome"],
+            vec!["--local-max-tokens", "0"],
+            vec!["--local-url", " "],
+            vec!["--claude-max-steps", "0"],
+        ] {
+            let mut args = vec!["freefall", "--brain", "local"];
+            args.extend(bad.iter());
+            let opts = Options::try_parse_from(args)?;
+            assert!(opts.validate().is_err(), "{bad:?}");
+        }
+        Ok(())
+    }
+
     use super::*;
 
     #[test]
