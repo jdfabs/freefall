@@ -72,7 +72,6 @@ The speaker's own voice must not trigger this:
 ```sh
 scripts/voice/setup.sh                       # once
 python scripts/voice/server.py &             # from the voice venv, keep it running
-mkdir -p ~/.local/share/freefall/models      # silero_vad.onnx goes here (see setup.sh)
 freefall --brain claude --mic --voice-out --stt-command scripts/voice/stt-client.py \
   --stt-silence-ms 600
 ```

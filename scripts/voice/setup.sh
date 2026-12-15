@@ -22,3 +22,7 @@ for f in kokoro-v1.0.onnx voices-v1.0.bin; do
 done
 HF_HOME="$MODELS/hf" "$PY" -c "from huggingface_hub import snapshot_download as s; s('mobiuslabsgmbh/faster-whisper-large-v3-turbo')"
 echo "done. start: $PY $(dirname "$(readlink -f "$0")")/server.py"
+
+# Silero VAD used by freefall for speech detection.
+[ -s "$MODELS/silero_vad.onnx" ] || curl -fL -o "$MODELS/silero_vad.onnx" \
+  https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx
