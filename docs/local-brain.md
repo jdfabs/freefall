@@ -4,7 +4,13 @@
 on this machine through an OpenAI-compatible endpoint. It uses the same
 observe/act loop as `--brain claude`: each step sends a screenshot and the
 conversation to the model, which replies with a JSON object
-`{"say", "commands", "done"}`. A missing `done` is treated as false. No audio
+`{"say", "commands", "done", "plan"?}`. `done` is required by the schema, and a
+reply with no commands (or only ink) also finishes the request. Each step sends
+only the current screenshot plus a text progress log (request, plan, earlier
+actions with results and whether the screen changed); a repeated action or two
+unchanged screens triggers a warning, and ignoring it ends the request with
+"I'm stuck on that". On Hyprland the system prompt also lists the compact
+shortcut set (honouring `--no-hyprland-bindings`). No audio
 is involved, and nothing leaves the machine.
 
 ## Run
@@ -33,6 +39,7 @@ thinking disabled, `--cache-reuse 256` and `--parallel 1`, under
 | `--local-model` | `local` | Model name sent in requests |
 | `--local-coords` | `norm1000` | `norm1000` (0-1000 scaled to the screen) or `pixels` |
 | `--local-max-tokens` | 400 | Reply token cap |
+| `--local-plan-thinking` | off | Let the model think on the first step (about 2.5 s slower) |
 | `--no-local-json-schema` | off | Do not send a `json_schema` response format |
 | `--claude-max-steps` | see `--help` | Step cap, shared with `--brain claude` |
 
