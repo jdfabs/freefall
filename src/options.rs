@@ -206,6 +206,7 @@ pub struct Options {
     #[arg(long)]
     pub stt_test: bool,
     /// Speech-to-text command; the 16 kHz mono WAV path is appended as the last argument.
+    /// Parsed with shell-like quoting, e.g. `--stt-command "whisper-cli -m '/my models/m.bin' -f"`.
     #[arg(long, value_name = "CMD", default_value = "voxtype -q transcribe")]
     pub stt_command: String,
     /// Silence in milliseconds that ends a dictated utterance.
@@ -394,8 +395,8 @@ impl Options {
             "Use an --stt-silence-ms between 200 and 10000"
         );
         ensure!(
-            self.stt_command.split_whitespace().next().is_some(),
-            "--stt-command must not be empty"
+            crate::stt::parse_command(&self.stt_command).is_ok(),
+            "--stt-command must not be empty and must have balanced quotes"
         );
         ensure!(
             self.fps > 0.0
