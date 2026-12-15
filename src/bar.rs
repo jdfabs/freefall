@@ -538,16 +538,28 @@ fn start_session(
                 return;
             }
         };
-        if let Err(e) = crate::native::run_controlled(
-            &session_opts,
-            backend,
-            trace_clone,
-            ctrl_rx,
-            inner_tx,
-            cancel_child,
-        )
-        .await
-        {
+        let ended = if session_opts.brain == crate::options::Brain::Claude {
+            crate::brain::claude::run_controlled(
+                &session_opts,
+                backend,
+                trace_clone,
+                ctrl_rx,
+                inner_tx,
+                cancel_child,
+            )
+            .await
+        } else {
+            crate::native::run_controlled(
+                &session_opts,
+                backend,
+                trace_clone,
+                ctrl_rx,
+                inner_tx,
+                cancel_child,
+            )
+            .await
+        };
+        if let Err(e) = ended {
             eprintln!("[BAR] Session ended with error: {e:#}");
         }
     });
