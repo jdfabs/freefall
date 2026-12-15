@@ -19,6 +19,7 @@ mod readback;
 mod renderer;
 mod sandbox;
 pub mod session;
+pub mod stt;
 pub mod wake;
 
 #[cfg(unix)]
